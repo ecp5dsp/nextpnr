@@ -52,6 +52,7 @@ struct ECP5Bitgen
     explicit ECP5Bitgen(Context *ctx) : ctx(ctx) {};
     Context *ctx;
     ChipConfig cc;
+    dict<std::pair<int, int>, dict<std::string, std::pair<std::string, IdString>>> dsp_selects;
     std::string get_trellis_wirename(Location loc, WireId wire)
     {
         std::string basename = ctx->loc_info(wire)->wire_data[wire.index].name.get();
@@ -93,14 +94,12 @@ struct ECP5Bitgen
         return bv;
     }
 
-    // Tie a wire using the CIB ties
-    void tie_cib_signal(WireId wire, bool value)
+    WireId find_cib_signal(WireId wire, std::string &basename)
     {
         static const std::regex cib_re("J([A-D]|CE|LSR|CLK)[0-7]");
         std::queue<WireId> signals;
         signals.push(wire);
         WireId cibsig;
-        std::string basename;
         while (true) {
             NPNR_ASSERT(!signals.empty());
             NPNR_ASSERT(signals.size() < 100);
@@ -108,10 +107,24 @@ struct ECP5Bitgen
             basename = ctx->get_wire_basename(cibsig).str(ctx);
             signals.pop();
             if (std::regex_match(basename, cib_re))
-                break;
+                return cibsig;
             for (auto pip : ctx->getPipsUphill(cibsig))
                 signals.push(ctx->getPipSrcWire(pip));
         }
+    }
+
+    bool cib_signal_free(WireId wire)
+    {
+        std::string basename;
+        return ctx->getBoundWireNet(find_cib_signal(wire, basename)) == nullptr;
+    }
+
+    void tie_cib_signal(WireId wire, bool value)
+    {
+        std::string basename;
+        WireId cibsig = find_cib_signal(wire, basename);
+        if (ctx->getBoundWireNet(cibsig) != nullptr)
+            return;
 
         bool out_value = value;
         if (basename.substr(0, 3) == "JCE")
@@ -491,8 +504,11 @@ struct ECP5Bitgen
     {
         for (auto port : ci->ports) {
             if (port.second.net == nullptr && port.second.type == PORT_IN) {
-                if (port.first.str(ctx).substr(0, 3) == "CLK" || port.first.str(ctx).substr(0, 2) == "CE" ||
-                    port.first.str(ctx).substr(0, 3) == "RST" || port.first.str(ctx).substr(0, 3) == "SRO" ||
+                if (port.first.str(ctx).substr(0, 2) == "CE" || port.first.str(ctx).substr(0, 3) == "RST") {
+                    tie_cib_signal(ctx->getBelPinWire(ci->bel, port.first), true);
+                    continue;
+                }
+                if (port.first.str(ctx).substr(0, 3) == "CLK" || port.first.str(ctx).substr(0, 3) == "SRO" ||
                     port.first.str(ctx).substr(0, 3) == "SRI" || port.first.str(ctx).substr(0, 2) == "RO" ||
                     port.first.str(ctx).substr(0, 2) == "MA" || port.first.str(ctx).substr(0, 2) == "MB" ||
                     port.first.str(ctx).substr(0, 3) == "CFB" || port.first.str(ctx).substr(0, 3) == "CIN" ||
@@ -1113,30 +1129,195 @@ struct ECP5Bitgen
         cc.tilegroups.push_back(tg);
     }
 
+    bool dsp_reset_idle(CellInfo *ci, const std::string &rst)
+    {
+        NetInfo *net = ci->getPort(ctx->id(rst));
+        if (net == nullptr)
+            return cib_signal_free(ctx->getBelPinWire(ci->bel, ctx->id(rst)));
+        return net->name == ctx->id("$PACKER_GND_NET");
+    }
+
+    std::string shared_clocked_rst(CellInfo *ci, const std::string &dsp, const std::string &reg)
+    {
+        Loc loc = ctx->getBelLocation(ci->bel);
+        int base = loc.x - loc.z, half = loc.z & 4;
+        std::string prim = dsp.substr(0, dsp.size() - 1) + std::to_string((dsp.back() - '0') & 3);
+        std::string name = prim + ".REG_" + reg + "_RST";
+        for (auto &pair : dsp_shared_selects()) {
+            const std::string &other = pair.first == name ? pair.second : pair.second == name ? pair.first : "";
+            if (other.empty())
+                continue;
+            int z = (other[other.find('.') - 1] - '0') + half;
+            std::string oreg = other.substr(other.find("REG_") + 4);
+            oreg = oreg.substr(0, oreg.size() - 4);
+            CellInfo *oc = ctx->getBoundBelCell(ctx->getBelByLocation(Loc(base + z, loc.y, z)));
+            if (oc != nullptr && str_or_default(oc->params, ctx->id("REG_" + oreg + "_CLK"), "NONE") != "NONE")
+                return str_or_default(oc->params, ctx->id("REG_" + oreg + "_RST"), "RST0");
+        }
+        return "";
+    }
+
+    std::string unclocked_dsp_reset(CellInfo *ci, const std::string &reg, const std::string &want)
+    {
+        for (const std::string &rst : {want, std::string("RST3"), std::string("RST0"), std::string("RST1"),
+                                       std::string("RST2")})
+            if (dsp_reset_idle(ci, rst))
+                return rst;
+        log_warning("%s '%s': no idle RST input for bypassed register %s, it will be cleared by %s\n",
+                    ci->type.c_str(ctx), ci->name.c_str(ctx), reg.c_str(), want.c_str());
+        return want;
+    }
+
+    void write_dsp_reg(CellInfo *ci, TileGroup &tg, const std::string &dsp, const std::string &reg,
+                       bool ce_always, bool rst_always, const std::string &unclocked_rst = "")
+    {
+        Loc loc = ctx->getBelLocation(ci->bel);
+        auto &selects = dsp_selects[std::make_pair(loc.x - loc.z, loc.y)];
+        auto write_select = [&](const std::string &sig, const std::string &value) {
+            std::string name = dsp + ".REG_" + reg + "_" + sig;
+            tg.config.add_enum(name, value);
+            selects[name] = std::make_pair(value, ci->name);
+        };
+
+        std::string clk = str_or_default(ci->params, ctx->id("REG_" + reg + "_CLK"), "NONE");
+        tg.config.add_enum(dsp + ".REG_" + reg + "_CLK", clk);
+        bool clocked = clk != "NONE";
+        if (clocked || ce_always)
+            write_select("CE", str_or_default(ci->params, ctx->id("REG_" + reg + "_CE"), "CE0"));
+        std::string rst = str_or_default(ci->params, ctx->id("REG_" + reg + "_RST"), "RST0");
+        if (!clocked && !unclocked_rst.empty())
+            rst = unclocked_rst;
+        else if (!clocked) {
+            std::string partner = shared_clocked_rst(ci, dsp, reg);
+            rst = !partner.empty() ? partner : unclocked_dsp_reset(ci, reg, rst_always ? rst : "RST3");
+        }
+        if (clocked || rst_always || rst != "RST3")
+            write_select("RST", rst);
+    }
+
+    static const std::vector<std::pair<std::string, std::string>> &dsp_shared_selects()
+    {
+        static const std::vector<std::pair<std::string, std::string>> shared = {
+                {"ALU54_3.REG_FLAG_CE", "ALU54_3.REG_OUTPUT1_CE"},
+                {"ALU54_3.REG_FLAG_CE", "MULT18_1.REG_OUTPUT_CE"},
+                {"ALU54_3.REG_OUTPUT0_CE", "MULT18_0.REG_OUTPUT_CE"},
+                {"ALU54_3.REG_OUTPUT0_CE", "MULT18_1.REG_OUTPUT_CE"},
+                {"ALU54_3.REG_OUTPUT1_CE", "MULT18_0.REG_OUTPUT_CE"},
+                {"ALU54_3.REG_OUTPUT1_CE", "MULT18_1.REG_OUTPUT_CE"},
+                {"ALU54_3.REG_FLAG_RST", "ALU54_3.REG_OUTPUT1_RST"},
+                {"ALU54_3.REG_FLAG_RST", "MULT18_1.REG_OUTPUT_RST"},
+                {"ALU54_3.REG_OUTPUT0_RST", "MULT18_1.REG_OUTPUT_RST"},
+                {"ALU54_3.REG_OUTPUT1_RST", "MULT18_1.REG_OUTPUT_RST"},
+                {"ALU54_3.REG_OUTPUT0_RST", "MULT18_0.REG_OUTPUT_RST"},
+                {"ALU54_3.REG_OUTPUT1_RST", "MULT18_0.REG_OUTPUT_RST"},
+                {"ALU54_3.REG_INPUTC0_CE", "ALU54_3.REG_INPUTCFB_CE"},
+                {"ALU54_3.REG_INPUTC0_CE", "MULT18_0.REG_INPUTC_CE"},
+                {"ALU54_3.REG_INPUTC1_CE", "ALU54_3.REG_INPUTCFB_CE"},
+                {"ALU54_3.REG_INPUTC1_CE", "MULT18_1.REG_INPUTC_CE"},
+                {"ALU54_3.REG_INPUTCFB_CE", "MULT18_0.REG_INPUTC_CE"},
+                {"ALU54_3.REG_INPUTCFB_CE", "MULT18_1.REG_INPUTC_CE"},
+                {"ALU54_3.REG_INPUTC0_RST", "ALU54_3.REG_INPUTCFB_RST"},
+                {"ALU54_3.REG_INPUTC0_RST", "MULT18_0.REG_INPUTC_RST"},
+                {"ALU54_3.REG_INPUTC1_RST", "ALU54_3.REG_INPUTCFB_RST"},
+                {"ALU54_3.REG_INPUTC1_RST", "MULT18_1.REG_INPUTC_RST"},
+                {"ALU54_3.REG_INPUTCFB_RST", "MULT18_0.REG_INPUTC_RST"},
+                {"ALU54_3.REG_INPUTCFB_RST", "MULT18_1.REG_INPUTC_RST"},
+        };
+        return shared;
+    }
+
+    void check_dsp_shared_selects()
+    {
+        const auto &shared = dsp_shared_selects();
+        auto to_right = [](std::string s) {
+            for (auto &m : {std::make_pair("ALU54_3", "ALU54_7"), std::make_pair("MULT18_0", "MULT18_4"),
+                            std::make_pair("MULT18_1", "MULT18_5")})
+                if (s.compare(0, strlen(m.first), m.first) == 0)
+                    return m.second + s.substr(strlen(m.first));
+            return s;
+        };
+        for (auto &block : dsp_selects) {
+            for (bool right : {false, true}) {
+                for (auto &pair : shared) {
+                    std::string a = right ? to_right(pair.first) : pair.first;
+                    std::string b = right ? to_right(pair.second) : pair.second;
+                    auto fa = block.second.find(a), fb = block.second.find(b);
+                    if (fa == block.second.end() || fb == block.second.end() || fa->second.first == fb->second.first)
+                        continue;
+                    if (pair.second == "MULT18_0.REG_OUTPUT_RST") {
+                        std::string alu_reg = pair.first.substr(strlen("ALU54_3."));
+                        alu_reg = alu_reg.substr(0, alu_reg.size() - strlen("RST")) + "CLK";
+                        const CellInfo *alu = ctx->cells.at(fa->second.second).get();
+                        if (str_or_default(alu->params, ctx->id(alu_reg), "NONE") == "NONE")
+                            continue;
+                    }
+                    log_error("DSP '%s' %s=%s and '%s' %s=%s share a select and must be the same.\n",
+                              fa->second.second.c_str(ctx), a.c_str(), fa->second.first.c_str(),
+                              fb->second.second.c_str(ctx), b.c_str(), fb->second.first.c_str());
+                }
+            }
+        }
+    }
+
+    void write_alu_inputc(CellInfo *alu, TileGroup &tg, const std::string &dsp, const std::string &alu_reg)
+    {
+        Loc loc = ctx->getBelLocation(alu->bel);
+        auto &selects = dsp_selects[std::make_pair(loc.x - loc.z, loc.y)];
+        tg.config.add_enum(dsp + ".REG_INPUTC_CLK", str_or_default(alu->params, ctx->id("REG_" + alu_reg + "_CLK"), "NONE"));
+        for (auto sig : {"CE", "RST"}) {
+            std::string name = dsp + ".REG_INPUTC_" + sig;
+            std::string value = str_or_default(alu->params, ctx->id("REG_" + alu_reg + "_" + sig), sig + std::string("0"));
+            tg.config.add_enum(name, value);
+            selects[name] = std::make_pair(value, alu->name);
+        }
+    }
+
+    CellInfo *half_alu(Loc loc)
+    {
+        bool first = loc.z == 0 || loc.z == 4;
+        CellInfo *alu = ctx->getBoundBelCell(ctx->getBelByLocation(Loc(loc.x + (first ? 3 : 2), loc.y, (loc.z & 4) + 3)));
+        return alu != nullptr && alu->type == id_ALU54B ? alu : nullptr;
+    }
+
     void write_mult18(CellInfo *ci)
     {
         TileGroup tg;
         Loc loc = ctx->getBelLocation(ci->bel);
         tg.tiles = get_dsp_tiles(ci->bel);
         std::string dsp = "MULT18_" + std::to_string(loc.z);
-        tg.config.add_enum(dsp + ".REG_INPUTA_CLK", str_or_default(ci->params, id_REG_INPUTA_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_INPUTA_CE", str_or_default(ci->params, id_REG_INPUTA_CE, "CE0"));
-        tg.config.add_enum(dsp + ".REG_INPUTA_RST", str_or_default(ci->params, id_REG_INPUTA_RST, "RST0"));
-        tg.config.add_enum(dsp + ".REG_INPUTB_CLK", str_or_default(ci->params, id_REG_INPUTB_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_INPUTB_CE", str_or_default(ci->params, id_REG_INPUTB_CE, "CE0"));
-        tg.config.add_enum(dsp + ".REG_INPUTB_RST", str_or_default(ci->params, id_REG_INPUTB_RST, "RST0"));
-        tg.config.add_enum(dsp + ".REG_INPUTC_CLK", str_or_default(ci->params, id_REG_INPUTC_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_PIPELINE_CLK", str_or_default(ci->params, id_REG_PIPELINE_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_PIPELINE_CE", str_or_default(ci->params, id_REG_PIPELINE_CE, "CE0"));
-        tg.config.add_enum(dsp + ".REG_PIPELINE_RST", str_or_default(ci->params, id_REG_PIPELINE_RST, "RST0"));
-        tg.config.add_enum(dsp + ".REG_OUTPUT_CLK", str_or_default(ci->params, id_REG_OUTPUT_CLK, "NONE"));
-        if (dsp == "MULT18_0" || dsp == "MULT18_4")
-            tg.config.add_enum(dsp + ".REG_OUTPUT_RST", str_or_default(ci->params, id_REG_OUTPUT_RST, "RST0"));
+        write_dsp_reg(ci, tg, dsp, "INPUTA", true, true);
+        write_dsp_reg(ci, tg, dsp, "INPUTB", true, true);
+        {
+            CellInfo *alu = half_alu(loc);
+            std::string alu_reg = (loc.z & 3) == 0 ? "INPUTC0" : "INPUTC1";
+            if (alu != nullptr && str_or_default(ci->params, id_REG_INPUTC_CLK, "NONE") == "NONE" &&
+                str_or_default(alu->params, ctx->id("REG_" + alu_reg + "_CLK"), "NONE") != "NONE")
+                write_alu_inputc(alu, tg, dsp, alu_reg);
+            else
+                write_dsp_reg(ci, tg, dsp, "INPUTC", false, false);
+        }
+        write_dsp_reg(ci, tg, dsp, "PIPELINE", true, true);
+        std::string out_rst;
+        {
+            bool first = loc.z == 0 || loc.z == 4;
+            CellInfo *alu = half_alu(loc);
+            if (alu != nullptr) {
+                std::vector<std::pair<IdString, IdString>> regs = {{id_REG_OUTPUT0_CLK, id_REG_OUTPUT0_RST},
+                                                                   {id_REG_OUTPUT1_CLK, id_REG_OUTPUT1_RST}};
+                if (!first)
+                    regs.push_back({id_REG_FLAG_CLK, id_REG_FLAG_RST});
+                for (auto &reg : regs)
+                    if (out_rst.empty() && str_or_default(alu->params, reg.first, "NONE") != "NONE")
+                        out_rst = str_or_default(alu->params, reg.second, "RST0");
+            }
+        }
+        write_dsp_reg(ci, tg, dsp, "OUTPUT", false, dsp == "MULT18_0" || dsp == "MULT18_4", out_rst);
 
         tg.config.add_enum(dsp + ".CLK0_DIV", str_or_default(ci->params, id_CLK0_DIV, "ENABLED"));
         tg.config.add_enum(dsp + ".CLK1_DIV", str_or_default(ci->params, id_CLK1_DIV, "ENABLED"));
         tg.config.add_enum(dsp + ".CLK2_DIV", str_or_default(ci->params, id_CLK2_DIV, "ENABLED"));
         tg.config.add_enum(dsp + ".CLK3_DIV", str_or_default(ci->params, id_CLK3_DIV, "ENABLED"));
+        tg.config.add_enum(dsp + ".HIGHSPEED_CLK", str_or_default(ci->params, id_HIGHSPEED_CLK, "NONE"));
         tg.config.add_enum(dsp + ".GSR", str_or_default(ci->params, id_GSR, "ENABLED"));
         tg.config.add_enum(dsp + ".SOURCEB_MODE", str_or_default(ci->params, id_SOURCEB_MODE, "B_SHIFT"));
         tg.config.add_enum(dsp + ".RESETMODE", str_or_default(ci->params, id_RESETMODE, "SYNC"));
@@ -1150,11 +1331,12 @@ struct ECP5Bitgen
         else
             tg.config.add_enum("DSP_RIGHT.CIBOUT", "ON");
 
-        // Some muxes default to INV, make all pass-thru
         for (auto port : {"CLK", "CE", "RST"}) {
             for (int i = 0; i < 4; i++) {
                 std::string sig = port + std::to_string(i);
-                tg.config.add_enum(dsp + "." + sig + "MUX", sig);
+                bool tied_rst = std::string(port) == "RST" && ci->getPort(ctx->id(sig)) == nullptr &&
+                                cib_signal_free(ctx->getBelPinWire(ci->bel, ctx->id(sig)));
+                tg.config.add_enum(dsp + "." + sig + "MUX", tied_rst ? "INV" : sig);
             }
         }
 
@@ -1168,25 +1350,30 @@ struct ECP5Bitgen
         Loc loc = ctx->getBelLocation(ci->bel);
         tg.tiles = get_dsp_tiles(ci->bel);
         std::string dsp = "ALU54_" + std::to_string(loc.z);
-        tg.config.add_enum(dsp + ".REG_INPUTC0_CLK", str_or_default(ci->params, id_REG_INPUTC0_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_INPUTC1_CLK", str_or_default(ci->params, id_REG_INPUTC1_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_OPCODEOP0_0_CLK", str_or_default(ci->params, id_REG_OPCODEOP0_0_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_OPCODEOP0_0_CE", str_or_default(ci->params, id_REG_OPCODEOP0_0_CE, "CE0"));
-        tg.config.add_enum(dsp + ".REG_OPCODEOP0_0_RST", str_or_default(ci->params, id_REG_OPCODEOP0_0_RST, "RST0"));
+        for (auto reg : {"INPUTC0", "INPUTC1", "INPUTCFB"})
+            write_dsp_reg(ci, tg, dsp, reg, false, false);
+        bool shares_regs = false;
+        for (auto reg : {"OUTPUT0", "OUTPUT1", "FLAG", "INPUTC0", "INPUTC1"})
+            shares_regs |= str_or_default(ci->params, ctx->id("REG_" + std::string(reg) + "_CLK"), "NONE") != "NONE";
+        for (int k = 0; k < 2; k++) {
+            std::string alu_reg = k == 0 ? "INPUTC0" : "INPUTC1";
+            BelId mult_bel = ctx->getBelByLocation(Loc(loc.x - 3 + k, loc.y, loc.z - 3 + k));
+            CellInfo *mult = mult_bel != BelId() ? ctx->getBoundBelCell(mult_bel) : nullptr;
+            if (mult_bel != BelId() && mult == nullptr &&
+                str_or_default(ci->params, ctx->id("REG_" + alu_reg + "_CLK"), "NONE") != "NONE")
+                write_alu_inputc(ci, tg, "MULT18_" + std::to_string(loc.z - 3 + k), alu_reg);
+            if (shares_regs && mult != nullptr && mult->type == id_MULT18X18D &&
+                str_or_default(mult->params, id_RESETMODE, "SYNC") != str_or_default(ci->params, id_RESETMODE, "SYNC"))
+                log_warning("ALU54B '%s' and MULT18X18D '%s' have different RESETMODEs, but share the ALU's "
+                            "output/C registers; on hardware those then reset as neither says\n",
+                            ci->name.c_str(ctx), mult->name.c_str(ctx));
+        }
+        for (auto reg : {"OPCODEOP0_0", "OPCODEOP0_1", "OPCODEIN_0", "OPCODEIN_1"})
+            write_dsp_reg(ci, tg, dsp, reg, true, true);
         tg.config.add_enum(dsp + ".REG_OPCODEOP1_0_CLK", str_or_default(ci->params, id_REG_OPCODEOP1_0_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_OPCODEOP0_1_CLK", str_or_default(ci->params, id_REG_OPCODEOP0_1_CLK, "NONE"));
         tg.config.add_enum(dsp + ".REG_OPCODEOP1_1_CLK", str_or_default(ci->params, id_REG_OPCODEOP1_1_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_OPCODEOP0_1_CE", str_or_default(ci->params, id_REG_OPCODEOP0_1_CE, "CE0"));
-        tg.config.add_enum(dsp + ".REG_OPCODEOP0_1_RST", str_or_default(ci->params, id_REG_OPCODEOP0_1_RST, "RST0"));
-        tg.config.add_enum(dsp + ".REG_OPCODEIN_0_CLK", str_or_default(ci->params, id_REG_OPCODEIN_0_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_OPCODEIN_0_CE", str_or_default(ci->params, id_REG_OPCODEIN_0_CE, "CE0"));
-        tg.config.add_enum(dsp + ".REG_OPCODEIN_0_RST", str_or_default(ci->params, id_REG_OPCODEIN_0_RST, "RST0"));
-        tg.config.add_enum(dsp + ".REG_OPCODEIN_1_CLK", str_or_default(ci->params, id_REG_OPCODEIN_1_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_OPCODEIN_1_CE", str_or_default(ci->params, id_REG_OPCODEIN_1_CE, "CE0"));
-        tg.config.add_enum(dsp + ".REG_OPCODEIN_1_RST", str_or_default(ci->params, id_REG_OPCODEIN_1_RST, "RST0"));
-        tg.config.add_enum(dsp + ".REG_OUTPUT0_CLK", str_or_default(ci->params, id_REG_OUTPUT0_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_OUTPUT1_CLK", str_or_default(ci->params, id_REG_OUTPUT1_CLK, "NONE"));
-        tg.config.add_enum(dsp + ".REG_FLAG_CLK", str_or_default(ci->params, id_REG_FLAG_CLK, "NONE"));
+        for (auto reg : {"OUTPUT0", "OUTPUT1", "FLAG"})
+            write_dsp_reg(ci, tg, dsp, reg, false, false);
         tg.config.add_enum(dsp + ".MCPAT_SOURCE", str_or_default(ci->params, id_MCPAT_SOURCE, "STATIC"));
         tg.config.add_enum(dsp + ".MASKPAT_SOURCE", str_or_default(ci->params, id_MASKPAT_SOURCE, "STATIC"));
         tg.config.add_word(dsp + ".MASK01", parse_init_str(str_or_default(ci->params, id_MASK01, "0x00000000000000"),
@@ -1213,19 +1400,9 @@ struct ECP5Bitgen
             tg.config.add_enum("DSP_LEFT.CIBOUT", "ON");
         else
             tg.config.add_enum("DSP_RIGHT.CIBOUT", "ON");
-        if (str_or_default(ci->params, id_REG_FLAG_CLK, "NONE") == "NONE") {
-            if (dsp == "ALU54_7") {
-                tg.config.add_enum("MULT18_5.CIBOUT_BYP", "ON");
-            } else if (dsp == "ALU54_3") {
-                tg.config.add_enum("MULT18_5.CIBOUT_BYP", "ON");
-            }
-        }
-        if (str_or_default(ci->params, id_REG_OUTPUT0_CLK, "NONE") == "NONE") {
-            if (dsp == "ALU54_7") {
-                tg.config.add_enum("MULT18_4.CIBOUT_BYP", "ON");
-            } else if (dsp == "ALU54_3") {
-                tg.config.add_enum("MULT18_0.CIBOUT_BYP", "ON");
-            }
+        for (auto reg : {"OUTPUT0", "OUTPUT1", "FLAG"}) {
+            bool bypass = str_or_default(ci->params, ctx->id(std::string("REG_") + reg + "_CLK"), "NONE") == "NONE";
+            tg.config.add_enum(dsp + "." + reg + "_BYP", bypass ? "ON" : "OFF");
         }
         tieoff_dsp_ports(ci);
         cc.tilegroups.push_back(tg);
@@ -1576,6 +1753,8 @@ struct ECP5Bitgen
                 NPNR_ASSERT_FALSE("unsupported cell type");
             }
         }
+
+        check_dsp_shared_selects();
 
         // Add some SYSCONFIG settings
         const std::string prefix = "arch.sysconfig.";

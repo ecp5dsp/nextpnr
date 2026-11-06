@@ -404,13 +404,18 @@ void Arch::remap_dsp_cell(CellInfo *ci, const std::array<IdString, 4> &ports, st
     std::array<Property, 4> new_clk_div_props = {};
     if (ports[0] == id_CLK0) {
         for (size_t i = 0; i < 4; i++) {
+            auto param = ci->params.find(clk_div_params[i]);
+            if (remap_ports[i] == IdString() && param != ci->params.end())
+                new_clk_div_props[i] = param->second;
+        }
+        for (size_t i = 0; i < 4; i++) {
             if (remap_ports[i] == IdString())
                 continue;
             auto param = ci->params.find(clk_div_params[i]);
             if (param == ci->params.end())
                 continue;
             size_t j = std::distance(ports.cbegin(), std::find(ports.cbegin(), ports.cend(), remap_ports[i]));
-            if (j != ports.size()) {
+            if (j != ports.size() && new_clk_div_props[j] == Property()) {
                 new_clk_div_props[j] = param->second;
             }
         }
