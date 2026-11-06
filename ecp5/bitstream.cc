@@ -515,7 +515,8 @@ struct ECP5Bitgen
     void tieoff_dsp_ports(CellInfo *ci)
     {
         for (auto port : ci->ports) {
-            if (port.second.net == nullptr && port.second.type == PORT_IN) {
+            if (port.second.net == nullptr && port.second.type == PORT_IN &&
+                ctx->getBelPinWire(ci->bel, port.first) != WireId()) {
                 if (port.first.str(ctx).substr(0, 2) == "CE" || port.first.str(ctx).substr(0, 3) == "RST") {
                     tie_cib_signal(ctx->getBelPinWire(ci->bel, port.first), true);
                     continue;
@@ -1471,7 +1472,18 @@ struct ECP5Bitgen
         }
         write_dsp_reg(ci, tg, dsp, "INPUTC", false, false);
         write_dsp_reg(ci, tg, dsp, "PIPELINE", true, true);
-        write_dsp_reg(ci, tg, dsp, "OUTPUT", false, x == 0 || x == 4);
+        std::string out_rst;
+        {
+            CellInfo *alu = half_alu24(loc, high);
+            bool feeds = false;
+            for (int i = 0; alu != nullptr && i < 18; i++) {
+                NetInfo *pn = ci->getPort(ctx->idf("P%d", i));
+                feeds |= pn != nullptr && (alu->getPort(ctx->idf("MA%d", i)) == pn || alu->getPort(ctx->idf("MB%d", i)) == pn);
+            }
+            if (feeds && str_or_default(alu->params, id_REG_OUTPUT_CLK, "NONE") != "NONE")
+                out_rst = str_or_default(alu->params, id_REG_OUTPUT_RST, "RST0");
+        }
+        write_dsp_reg(ci, tg, dsp, "OUTPUT", false, x == 0 || x == 4, out_rst);
 
         for (auto clk : {"CLK0", "CLK1", "CLK2", "CLK3"})
             tg.config.add_enum(dsp + "." + clk + "_DIV", str_or_default(ci->params, ctx->id(clk + std::string("_DIV")), "ENABLED"));
@@ -1521,6 +1533,40 @@ struct ECP5Bitgen
             }
         }
 
+        tieoff_dsp_ports(ci);
+        cc.tilegroups.push_back(tg);
+    }
+
+    void write_alu24(CellInfo *ci)
+    {
+        TileGroup tg;
+        Loc loc = ctx->getBelLocation(ci->bel);
+        tg.tiles = get_dsp_tiles(ci->bel);
+        std::string dsp = "ALU24_" + std::to_string(loc.z & 7);
+        std::string alu54 = std::string("ALU54_") + ((loc.z & 7) < 4 ? "3" : "7");
+        for (int k = 0; k < 2; k++) {
+            for (auto sig : {"CLK", "CE", "RST"}) {
+                IdString from = ctx->idf("REG_OPCODE_%d_%s", k, sig);
+                if (ci->params.count(from))
+                    ci->params[ctx->idf("REG_OPCODEOP0_%d_%s", k, sig)] = ci->params.at(from);
+            }
+            write_dsp_reg(ci, tg, alu54, "OPCODEOP0_" + std::to_string(k), true, true);
+            tg.config.add_enum(alu54 + ".REG_OPCODEIN_" + std::to_string(k) + "_CLK", "NONE");
+        }
+        for (auto reg : {"OUTPUT", "INPUTCFB"})
+            write_dsp_reg(ci, tg, dsp, reg, false, false);
+        for (auto clk : {"CLK0", "CLK1", "CLK2", "CLK3"})
+            tg.config.add_enum(dsp + "." + clk + "_DIV", str_or_default(ci->params, ctx->id(clk + std::string("_DIV")), "ENABLED"));
+        tg.config.add_enum(dsp + ".GSR", str_or_default(ci->params, id_GSR, "ENABLED"));
+        tg.config.add_enum(dsp + ".RESETMODE", str_or_default(ci->params, id_RESETMODE, "SYNC"));
+        tg.config.add_enum(dsp + ".OPCINSEL", str_or_default(ci->params, id_OPCINSEL, "0"));
+        tg.config.add_enum(dsp + ".OPADDNSUBMUX", ci->getPort(id_OPADDNSUB) != nullptr
+                                                          ? "OPADDNSUB"
+                                                          : str_or_default(ci->params, ctx->id("OPADDNSUBMUX"), "INV"));
+        tg.config.add_enum(dsp + ".MODE", "ALU24B");
+        tg.config.add_enum((loc.z & 7) < 4 ? "DSP_LEFT.CIBOUT" : "DSP_RIGHT.CIBOUT", "ON");
+        if (str_or_default(ci->params, id_REG_OUTPUT_CLK, "NONE") == "NONE")
+            tg.config.add_enum(dsp + ".OUTPUT_BYP", "ON");
         tieoff_dsp_ports(ci);
         cc.tilegroups.push_back(tg);
     }
@@ -1862,6 +1908,8 @@ struct ECP5Bitgen
                 write_pradd18(ci);
             } else if (ci->type == id_MULT9X9D) {
                 write_mult9(ci);
+            } else if (ci->type == id_ALU24B) {
+                write_alu24(ci);
             } else if (ci->type == id_EHXPLLL) {
                 write_pll(ci);
             } else if (ci->type.in(id_IOLOGIC, id_SIOLOGIC)) {
