@@ -331,8 +331,8 @@ struct ECP5Bitgen
         Loc loc = ctx->getBelLocation(bel);
 
         static const std::set<std::string> dsp8 = {"MIB_DSP8", "DSP_SPINE_UL0", "DSP_SPINE_UR0", "DSP_SPINE_UR1"};
-        if (ctx->getBelType(bel) == id_MULT18X18D) {
-            switch (loc.z) {
+        if (ctx->getBelType(bel).in(id_MULT18X18D, id_PRADD18A)) {
+            switch (loc.z & 7) {
             case 0:
                 tiles.push_back(ctx->get_tile_by_type_loc(loc.y, loc.x, "MIB_DSP0"));
                 tiles.push_back(ctx->get_tile_by_type_loc(loc.y, loc.x, "MIB2_DSP0"));
@@ -1145,7 +1145,7 @@ struct ECP5Bitgen
     std::string shared_clocked_rst(CellInfo *ci, const std::string &dsp, const std::string &reg)
     {
         Loc loc = ctx->getBelLocation(ci->bel);
-        int base = loc.x - loc.z, half = loc.z & 4;
+        int base = loc.x - (loc.z & 7), half = loc.z & 4;
         std::string prim = dsp.substr(0, dsp.size() - 1) + std::to_string((dsp.back() - '0') & 3);
         std::string name = prim + ".REG_" + reg + "_RST";
         for (auto &pair : dsp_shared_selects()) {
@@ -1177,7 +1177,7 @@ struct ECP5Bitgen
                        bool ce_always, bool rst_always, const std::string &unclocked_rst = "")
     {
         Loc loc = ctx->getBelLocation(ci->bel);
-        auto &selects = dsp_selects[std::make_pair(loc.x - loc.z, loc.y)];
+        auto &selects = dsp_selects[std::make_pair(loc.x - (loc.z & 7), loc.y)];
         auto write_select = [&](const std::string &sig, const std::string &value) {
             std::string name = dsp + ".REG_" + reg + "_" + sig;
             tg.config.add_enum(name, value);
@@ -1350,7 +1350,8 @@ struct ECP5Bitgen
                 cfb_used |= alu->getPort(ctx->id("CFB" + std::to_string(i))) != nullptr;
             tg.config.add_enum("ALU54_" + std::to_string(alu_z) + (hi ? ".CFBHI" : ".CFBLO"), cfb_used ? "ON" : "OFF");
         }
-        if (str_or_default(ci->params, id_REG_OUTPUT_CLK, "NONE") == "NONE" && ci->cluster == ClusterId())
+        if (str_or_default(ci->params, id_REG_OUTPUT_CLK, "NONE") == "NONE" &&
+            (ci->cluster == ClusterId() || ctx->cells.at(ci->cluster)->type != id_ALU54B))
             tg.config.add_enum(dsp + ".CIBOUT_BYP", "ON");
 
         if (loc.z < 4)
@@ -1366,6 +1367,62 @@ struct ECP5Bitgen
                 tg.config.add_enum(dsp + "." + sig + "MUX", tied_rst ? "INV" : sig);
             }
         }
+
+        tieoff_dsp_ports(ci);
+        cc.tilegroups.push_back(tg);
+    }
+
+    void write_pradd18(CellInfo *ci)
+    {
+        TileGroup tg;
+        Loc loc = ctx->getBelLocation(ci->bel);
+        tg.tiles = get_dsp_tiles(ci->bel);
+        int z = loc.z - 8;
+        std::string dsp = "PRADD18_" + std::to_string(z);
+        CellInfo *mult = ctx->getBoundBelCell(ctx->getBelByLocation(Loc(loc.x, loc.y, z)));
+        NetInfo *po = nullptr;
+        for (int i = 0; i < 18 && po == nullptr; i++)
+            po = ci->getPort(ctx->idf("PO%d", i));
+        bool fed = false;
+        for (int i = 0; mult != nullptr && i < 18; i++)
+            fed |= po != nullptr && mult->getPort(ctx->idf("A%d", i)) == po;
+        if (!fed)
+            log_error("PRADD18A '%s' must be placed with the MULT18X18D it feeds (at %s), check the BEL attributes.\n",
+                      ci->name.c_str(ctx), ctx->nameOfBel(ctx->getBelByLocation(Loc(loc.x, loc.y, z))));
+        for (auto &param : std::vector<std::pair<IdString, std::string>>{
+                     {id_REG_INPUTC_CLK, "NONE"}, {id_REG_INPUTC_CE, "CE0"}, {id_REG_INPUTC_RST, "RST0"},
+                     {id_CLK0_DIV, "ENABLED"}, {id_CLK1_DIV, "ENABLED"}, {id_CLK2_DIV, "ENABLED"},
+                     {id_CLK3_DIV, "ENABLED"}, {id_GSR, "ENABLED"}, {id_HIGHSPEED_CLK, "NONE"},
+                     {id_RESETMODE, "SYNC"}}) {
+            std::string pv = str_or_default(ci->params, param.first, param.second);
+            std::string mv = str_or_default(mult->params, param.first, param.second);
+            if (pv != mv)
+                log_error("PRADD18A '%s' %s=%s differs from its MULT18X18D '%s' %s=%s: they share this setting.\n",
+                          ci->name.c_str(ctx), param.first.c_str(ctx), pv.c_str(), mult->name.c_str(ctx),
+                          param.first.c_str(ctx), mv.c_str());
+        }
+
+        write_dsp_reg(ci, tg, dsp, "INPUTA", true, true);
+        write_dsp_reg(ci, tg, dsp, "INPUTB", true, true);
+        write_dsp_reg(ci, tg, dsp, "OPPRE", true, true);
+        tg.config.add_enum(dsp + ".RESETMODE", str_or_default(ci->params, id_RESETMODE, "SYNC"));
+        tg.config.add_enum(dsp + ".SOURCEA_MODE", str_or_default(ci->params, id_SOURCEA_MODE, "A_SHIFT"));
+        tg.config.add_enum(dsp + ".SOURCEB_MODE", str_or_default(ci->params, id_SOURCEB_MODE, "SHIFT"));
+        tg.config.add_enum(dsp + ".SYMMETRY_MODE", str_or_default(ci->params, id_SYMMETRY_MODE, "DIRECT"));
+        std::string fb_mux = str_or_default(ci->params, id_FB_MUX, "SHIFT");
+        bool right = z == 1 || z == 5;
+        if (right != (fb_mux != "DISABLED"))
+            log_error("PRADD18A '%s' FB_MUX=%s at %s: the left pre-adders (PRADD18_0/4) need DISABLED, the right "
+                      "ones (PRADD18_1/5) SHIFT or SHIFT_BYPASS.\n",
+                      ci->name.c_str(ctx), fb_mux.c_str(), ctx->nameOfBel(ci->bel));
+        if (right)
+            tg.config.add_enum(dsp + ".FB_MUX", fb_mux);
+        std::string sourcea_mode = str_or_default(ci->params, id_SOURCEA_MODE, "A_SHIFT");
+        bool sourcea_shift = sourcea_mode == "A_SHIFT" || sourcea_mode == "C_SHIFT";
+        tg.config.add_enum(dsp + ".SOURCEAMUX", ci->getPort(id_SOURCEA) != nullptr
+                                                        ? (sourcea_shift ? "SOURCEA" : "0")
+                                                        : str_or_default(ci->params, ctx->id("SOURCEAMUX"), "0"));
+        tg.config.add_enum(dsp + ".MODE", "PRADD18A");
 
         tieoff_dsp_ports(ci);
         cc.tilegroups.push_back(tg);
@@ -1704,6 +1761,8 @@ struct ECP5Bitgen
                 write_mult18(ci);
             } else if (ci->type == id_ALU54B) {
                 write_alu54(ci);
+            } else if (ci->type == id_PRADD18A) {
+                write_pradd18(ci);
             } else if (ci->type == id_EHXPLLL) {
                 write_pll(ci);
             } else if (ci->type.in(id_IOLOGIC, id_SIOLOGIC)) {
