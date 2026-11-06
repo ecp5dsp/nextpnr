@@ -1029,6 +1029,12 @@ struct Arch : BaseArch<ArchRanges>
     bool get_delay_from_tmg_db(IdString tctype, IdString from, IdString to, DelayQuad &delay) const;
     void get_setuphold_from_tmg_db(IdString tctype, IdString clock, IdString port, DelayPair &setup,
                                    DelayPair &hold) const;
+    bool lookup_setuphold_from_tmg_db(IdString tctype, IdString clock, IdString port, DelayPair &setup,
+                                      DelayPair &hold) const;
+    std::vector<TimingClockingInfo> get_alu_clocking(const CellInfo *cell, IdString port) const;
+    std::vector<TimingClockingInfo> get_mult_clocking(const CellInfo *cell, IdString port) const;
+    bool add_dsp_clocking(std::vector<TimingClockingInfo> &infos, IdString clock, IdString timing_id,
+                          IdString db_pin, bool is_output) const;
 
     // -------------------------------------------------
     // Placement validity checks

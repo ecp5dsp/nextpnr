@@ -886,6 +886,13 @@ bool Arch::get_delay_from_tmg_db(IdString tctype, IdString from, IdString to, De
 void Arch::get_setuphold_from_tmg_db(IdString tctype, IdString clock, IdString port, DelayPair &setup,
                                      DelayPair &hold) const
 {
+    if (!lookup_setuphold_from_tmg_db(tctype, clock, port, setup, hold))
+        NPNR_ASSERT_FALSE("failed to find timing cell in db");
+}
+
+bool Arch::lookup_setuphold_from_tmg_db(IdString tctype, IdString clock, IdString port, DelayPair &setup,
+                                        DelayPair &hold) const
+{
     for (auto &tc : speed_grade->cell_timings) {
         if (tc.cell_type == tctype.index) {
             for (auto &sh : tc.setup_holds) {
@@ -894,12 +901,347 @@ void Arch::get_setuphold_from_tmg_db(IdString tctype, IdString clock, IdString p
                     setup.min_delay = sh.min_setup;
                     hold.max_delay = sh.max_hold;
                     hold.min_delay = sh.min_hold;
-                    return;
+                    return true;
                 }
             }
         }
     }
-    NPNR_ASSERT_FALSE("failed to find timing cell in db");
+    return false;
+}
+
+namespace {
+struct AluPort
+{
+    enum Kind
+    {
+        IGNORE,
+        CLOCK,
+        CTRL,
+        INPUT,
+        OUTPUT,
+    } kind = IGNORE;
+    IdString db_pin;
+    int bit = -1;
+    bool carry_ordered = false;
+    int n_stages = 0;
+    ArchCellInfo::AluReg stages[2] = {};
+};
+
+AluPort alu_port(const Arch *arch, IdString port)
+{
+    AluPort p;
+    const std::string &name = port.str(arch);
+    size_t i = name.size();
+    while (i > 0 && std::isdigit(name.at(i - 1)))
+        i--;
+    std::string bus = name.substr(0, i);
+    if (i < name.size())
+        p.bit = std::stoi(name.substr(i));
+    auto set_stages = [&](std::initializer_list<ArchCellInfo::AluReg> stages) {
+        for (auto s : stages)
+            p.stages[p.n_stages++] = s;
+    };
+    if (bus == "CLK") {
+        p.kind = AluPort::CLOCK;
+    } else if (bus == "CE" || bus == "RST") {
+        p.kind = AluPort::CTRL;
+        p.db_pin = bus == "CE" ? id_CE0 : id_RST0;
+    } else if (bus == "OP") {
+        p.kind = AluPort::INPUT;
+        p.db_pin = port;
+        if (p.bit < 7)
+            set_stages({ArchCellInfo::ALU_OPCODEIN_0, ArchCellInfo::ALU_OPCODEIN_1});
+        else if (p.bit == 7)
+            set_stages({ArchCellInfo::ALU_OPCODEOP0_0, ArchCellInfo::ALU_OPCODEOP0_1});
+        else
+            set_stages({ArchCellInfo::ALU_OPCODEOP1_0, ArchCellInfo::ALU_OPCODEOP1_1});
+    } else if (bus == "C") {
+        p.kind = AluPort::INPUT;
+        p.db_pin = id_C;
+        p.carry_ordered = true;
+        set_stages({p.bit < 27 ? ArchCellInfo::ALU_INPUTC0 : ArchCellInfo::ALU_INPUTC1});
+    } else if (bus == "CFB") {
+        p.kind = AluPort::INPUT;
+        p.db_pin = id_CFB;
+        set_stages({ArchCellInfo::ALU_INPUTCFB});
+    } else if (bus == "A" || bus == "B" || bus == "MA" || bus == "MB") {
+        p.kind = AluPort::INPUT;
+        p.db_pin = arch->id(bus);
+        p.carry_ordered = true;
+    } else if (bus == "CIN") {
+        p.kind = AluPort::INPUT;
+        p.db_pin = id_CIN;
+    } else if (port.in(id_SIGNEDIA, id_SIGNEDIB)) {
+        p.kind = AluPort::INPUT;
+        p.db_pin = port;
+    } else if (bus == "R" || bus == "CO") {
+        p.kind = AluPort::OUTPUT;
+        p.db_pin = arch->id(bus);
+        p.stages[0] = p.bit < 18 ? ArchCellInfo::ALU_OUTPUT0 : ArchCellInfo::ALU_OUTPUT1;
+    } else if (port.in(id_EQZ, id_EQZM, id_EQOM, id_EQPAT, id_EQPATB, id_OVER, id_UNDER, id_OVERUNDER)) {
+        p.kind = AluPort::OUTPUT;
+        p.db_pin = port;
+        p.stages[0] = ArchCellInfo::ALU_FLAG;
+    }
+    return p;
+}
+
+IdString alu_stage_timing_id(ArchCellInfo::AluReg stage)
+{
+    switch (stage) {
+    case ArchCellInfo::ALU_INPUTC0:
+    case ArchCellInfo::ALU_INPUTC1:
+        return id_ALU54B_REGS_INPUTC;
+    case ArchCellInfo::ALU_INPUTCFB:
+        return id_ALU54B_REGS_NONE;
+    case ArchCellInfo::ALU_OPCODEIN_0:
+    case ArchCellInfo::ALU_OPCODEOP0_0:
+    case ArchCellInfo::ALU_OPCODEOP1_0:
+        return id_ALU54B_REGS_OPIN;
+    case ArchCellInfo::ALU_OPCODEIN_1:
+    case ArchCellInfo::ALU_OPCODEOP0_1:
+    case ArchCellInfo::ALU_OPCODEOP1_1:
+        return id_ALU54B_REGS_OPPIPE;
+    case ArchCellInfo::ALU_OUTPUT0:
+    case ArchCellInfo::ALU_OUTPUT1:
+        return id_ALU54B_REGS_OUTPUT;
+    case ArchCellInfo::ALU_FLAG:
+        return id_ALU54B_REGS_FLAG;
+    default:
+        NPNR_ASSERT_FALSE("bad ALU54B register stage");
+    }
+}
+
+bool alu_input_registered(const CellInfo *cell, const AluPort &p)
+{
+    for (int i = 0; i < p.n_stages; i++)
+        if (cell->aluInfo.clk[p.stages[i]] != IdString())
+            return true;
+    return false;
+}
+
+struct MultPort
+{
+    enum Kind
+    {
+        IGNORE,
+        CLOCK,
+        CTRL,
+        INPUT,
+        OUTPUT,
+    } kind = IGNORE;
+    IdString db_pin;
+    IdString fallback;
+    int bit = -1;
+    bool operand_bit = false;
+    char side = 0;
+    ArchCellInfo::MultReg stage = ArchCellInfo::MULT_REG_COUNT;
+};
+
+MultPort mult_port(const Arch *arch, IdString port)
+{
+    MultPort p;
+    const std::string &name = port.str(arch);
+    size_t i = name.size();
+    while (i > 0 && std::isdigit(name.at(i - 1)))
+        i--;
+    std::string bus = name.substr(0, i);
+    if (i < name.size())
+        p.bit = std::stoi(name.substr(i));
+    auto input = [&](IdString db_pin, char side, ArchCellInfo::MultReg stage, bool operand_bit) {
+        p.kind = MultPort::INPUT;
+        p.db_pin = db_pin;
+        p.side = side;
+        p.stage = stage;
+        p.operand_bit = operand_bit;
+    };
+    if (bus == "CLK") {
+        p.kind = MultPort::CLOCK;
+    } else if (bus == "CE" || bus == "RST") {
+        p.kind = MultPort::CTRL;
+        p.db_pin = bus == "CE" ? id_CE0 : id_RST0;
+    } else if (bus == "A" && p.bit != -1) {
+        input(id_A, 'A', ArchCellInfo::MULT_INPUTA, true);
+    } else if (bus == "B" && p.bit != -1) {
+        input(id_B, 'B', ArchCellInfo::MULT_INPUTB, true);
+    } else if (bus == "C" && p.bit != -1) {
+        input(id_C, 'B', ArchCellInfo::MULT_INPUTC, true);
+    } else if (bus == "SRIA" && p.bit != -1) {
+        input(id_SRIA, 'A', ArchCellInfo::MULT_INPUTA, true);
+        p.fallback = id_A;
+    } else if (bus == "SRIB" && p.bit != -1) {
+        input(id_SRIB, 'B', ArchCellInfo::MULT_INPUTB, true);
+        p.fallback = id_B;
+    } else if (port.in(id_SOURCEA, id_SIGNEDA)) {
+        input(port, 'A', ArchCellInfo::MULT_INPUTA, false);
+    } else if (port.in(id_SOURCEB, id_SIGNEDB)) {
+        input(port, 'B', ArchCellInfo::MULT_INPUTB, false);
+    } else if (bus == "P") {
+        p.kind = MultPort::OUTPUT;
+        p.db_pin = id_P;
+    } else if (bus == "ROA" || bus == "SROA") {
+        p.kind = MultPort::OUTPUT;
+        p.db_pin = bus == "ROA" ? id_ROA : id_SROA;
+        p.side = 'A';
+        p.stage = ArchCellInfo::MULT_INPUTA;
+    } else if (bus == "ROB" || bus == "SROB") {
+        p.kind = MultPort::OUTPUT;
+        p.db_pin = bus == "ROB" ? id_ROB : id_SROB;
+        p.side = 'B';
+        p.stage = ArchCellInfo::MULT_INPUTB;
+    } else if (port == id_SIGNEDP) {
+        p.kind = MultPort::OUTPUT;
+        p.db_pin = port;
+    }
+    return p;
+}
+
+bool mult_input_used(const CellInfo *cell, const MultPort &p)
+{
+    if (p.db_pin == id_B)
+        return cell->multInfo.uses_b;
+    if (p.db_pin == id_C)
+        return cell->multInfo.uses_c;
+    if (p.db_pin == id_SRIB)
+        return cell->multInfo.uses_srib;
+    return true;
+}
+}
+
+bool Arch::add_dsp_clocking(std::vector<TimingClockingInfo> &infos, IdString clock, IdString timing_id,
+                            IdString db_pin, bool is_output) const
+{
+    TimingClockingInfo info;
+    info.clock_port = clock;
+    info.edge = RISING_EDGE;
+    info.setup = info.hold = DelayPair(0);
+    info.clockToQ = DelayQuad(0);
+    if (is_output) {
+        if (!get_delay_from_tmg_db(timing_id, id_CLK0, db_pin, info.clockToQ))
+            return false;
+    } else if (!lookup_setuphold_from_tmg_db(timing_id, id_CLK0, db_pin, info.setup, info.hold)) {
+        return false;
+    }
+    for (auto &other : infos) {
+        if (other.clock_port == info.clock_port) {
+            other.clockToQ = DelayQuad(std::max(other.clockToQ.minDelay(), info.clockToQ.minDelay()),
+                                       std::max(other.clockToQ.maxDelay(), info.clockToQ.maxDelay()));
+            other.setup = DelayPair(std::max(other.setup.min_delay, info.setup.min_delay),
+                                    std::max(other.setup.max_delay, info.setup.max_delay));
+            other.hold = DelayPair(std::max(other.hold.min_delay, info.hold.min_delay),
+                                   std::max(other.hold.max_delay, info.hold.max_delay));
+            return true;
+        }
+    }
+    infos.push_back(info);
+    return true;
+}
+
+std::vector<TimingClockingInfo> Arch::get_mult_clocking(const CellInfo *cell, IdString port) const
+{
+    std::vector<TimingClockingInfo> infos;
+    const auto &clk = cell->multInfo.clk;
+    MultPort p = mult_port(this, port);
+    IdString pipe = clk[ArchCellInfo::MULT_PIPELINE], out = clk[ArchCellInfo::MULT_OUTPUT];
+    if (p.kind == MultPort::CTRL) {
+        for (int s = 0; s < ArchCellInfo::MULT_REG_COUNT; s++) {
+            if (clk[s] != IdString()) {
+                add_dsp_clocking(infos, clk[s], id_MULT18X18D_REGS_INPUT, p.db_pin, false);
+                break;
+            }
+        }
+    } else if (p.kind == MultPort::INPUT && mult_input_used(cell, p)) {
+        auto add_setup = [&](IdString clock, IdString timing_id) {
+            if (!add_dsp_clocking(infos, clock, timing_id, p.db_pin, false) && p.fallback != IdString())
+                add_dsp_clocking(infos, clock, timing_id, p.fallback, false);
+        };
+        if (clk[p.stage] != IdString())
+            add_setup(clk[p.stage], id_MULT18X18D_REGS_INPUT);
+        else if (pipe != IdString())
+            add_setup(pipe, id_MULT18X18D_REGS_PIPELINE);
+        else if (out != IdString())
+            add_setup(out, id_MULT18X18D_REGS_OUTPUT);
+    } else if (p.kind == MultPort::OUTPUT && p.db_pin == id_P) {
+        if (out != IdString()) {
+            add_dsp_clocking(infos, out, id_MULT18X18D_REGS_OUTPUT, id_P, true);
+        } else if (pipe != IdString()) {
+            add_dsp_clocking(infos, pipe, id_MULT18X18D_REGS_PIPELINE, id_P, true);
+        } else {
+            for (auto s : {ArchCellInfo::MULT_INPUTA, ArchCellInfo::MULT_INPUTB, ArchCellInfo::MULT_INPUTC})
+                if (clk[s] != IdString())
+                    add_dsp_clocking(infos, clk[s], id_MULT18X18D_REGS_INPUT, id_P, true);
+        }
+    } else if (p.kind == MultPort::OUTPUT && p.stage != ArchCellInfo::MULT_REG_COUNT && clk[p.stage] != IdString()) {
+        add_dsp_clocking(infos, clk[p.stage], id_MULT18X18D_REGS_INPUT, p.db_pin, true);
+    }
+    return infos;
+}
+
+std::vector<TimingClockingInfo> Arch::get_alu_clocking(const CellInfo *cell, IdString port) const
+{
+    std::vector<TimingClockingInfo> infos;
+    const auto &clk = cell->aluInfo.clk;
+    AluPort p = alu_port(this, port);
+    auto add = [&](ArchCellInfo::AluReg stage, IdString db_pin, bool is_output) {
+        add_dsp_clocking(infos, clk[stage], alu_stage_timing_id(stage), db_pin, is_output);
+    };
+    static const ArchCellInfo::AluReg out_stages[] = {ArchCellInfo::ALU_OUTPUT0, ArchCellInfo::ALU_OUTPUT1,
+                                                       ArchCellInfo::ALU_FLAG};
+    static const std::vector<std::vector<ArchCellInfo::AluReg>> in_groups = {
+            {ArchCellInfo::ALU_INPUTC0},
+            {ArchCellInfo::ALU_INPUTC1},
+            {ArchCellInfo::ALU_OPCODEIN_0, ArchCellInfo::ALU_OPCODEIN_1},
+            {ArchCellInfo::ALU_OPCODEOP0_0, ArchCellInfo::ALU_OPCODEOP0_1},
+            {ArchCellInfo::ALU_OPCODEOP1_0, ArchCellInfo::ALU_OPCODEOP1_1}};
+
+    if (p.kind == AluPort::CTRL) {
+        int first = -1;
+        bool input_side = false;
+        for (int s = 0; s < ArchCellInfo::ALU_REG_COUNT; s++) {
+            if (clk[s] == IdString())
+                continue;
+            if (first == -1)
+                first = s;
+            input_side |= s < ArchCellInfo::ALU_OUTPUT0;
+        }
+        if (first == -1)
+            return infos;
+        TimingClockingInfo info;
+        info.clock_port = clk[first];
+        info.edge = RISING_EDGE;
+        info.clockToQ = DelayQuad(0);
+        IdString timing_id = input_side ? id_ALU54B_REGS_INPUTC
+                                        : (clk[ArchCellInfo::ALU_OUTPUT0] != IdString() ||
+                                                           clk[ArchCellInfo::ALU_OUTPUT1] != IdString()
+                                                   ? id_ALU54B_REGS_OUTPUT
+                                                   : id_ALU54B_REGS_FLAG);
+        if (lookup_setuphold_from_tmg_db(timing_id, id_CLK0, p.db_pin, info.setup, info.hold))
+            infos.push_back(info);
+    } else if (p.kind == AluPort::INPUT) {
+        for (int i = 0; i < p.n_stages; i++) {
+            if (clk[p.stages[i]] != IdString()) {
+                add(p.stages[i], p.db_pin, false);
+                return infos;
+            }
+        }
+        for (auto s : out_stages)
+            if (clk[s] != IdString())
+                add(s, p.db_pin, false);
+    } else if (p.kind == AluPort::OUTPUT) {
+        if (clk[p.stages[0]] != IdString()) {
+            add(p.stages[0], p.db_pin, true);
+            return infos;
+        }
+        for (auto &group : in_groups) {
+            for (auto it = group.rbegin(); it != group.rend(); ++it) {
+                if (clk[*it] != IdString()) {
+                    add(*it, p.db_pin, true);
+                    break;
+                }
+            }
+        }
+    }
+    return infos;
 }
 
 bool Arch::getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort, DelayQuad &delay) const
@@ -940,14 +1282,34 @@ bool Arch::getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort
     } else if (cell->type == id_DP16KD) {
         return false;
     } else if (cell->type == id_MULT18X18D) {
-        if (cell->multInfo.is_clocked)
+        MultPort from = mult_port(this, fromPort), to = mult_port(this, toPort);
+        if (from.kind != MultPort::INPUT || to.kind != MultPort::OUTPUT)
             return false;
-        std::string fn = fromPort.str(this), tn = toPort.str(this);
-        if (fn.size() > 1 && (fn.front() == 'A' || fn.front() == 'B') && std::isdigit(fn.at(1))) {
-            if (tn.size() > 1 && tn.front() == 'P' && std::isdigit(tn.at(1)))
-                return get_delay_from_tmg_db(cell->multInfo.timing_id, id(std::string("") + fn.front()), id_P, delay);
-        }
-        return false;
+        const auto &clk = cell->multInfo.clk;
+        if (to.db_pin == id_SIGNEDP)
+            return from.db_pin.in(id_SIGNEDA, id_SIGNEDB) &&
+                   get_delay_from_tmg_db(id_MULT18X18D_REGS_NONE, from.db_pin, to.db_pin, delay);
+        if (!mult_input_used(cell, from) || clk[from.stage] != IdString())
+            return false;
+        if (to.db_pin.in(id_ROA, id_ROB))
+            return from.db_pin == (to.db_pin == id_ROA ? id_A : id_B) &&
+                   get_delay_from_tmg_db(id_MULT18X18D_REGS_NONE, from.db_pin, to.db_pin, delay);
+        if (to.db_pin.in(id_SROA, id_SROB))
+            return from.side == to.side && !from.db_pin.in(id_SIGNEDA, id_SIGNEDB) &&
+                   get_delay_from_tmg_db(id_MULT18X18D_REGS_NONE, from.db_pin, to.db_pin, delay);
+        if (clk[ArchCellInfo::MULT_PIPELINE] != IdString() || clk[ArchCellInfo::MULT_OUTPUT] != IdString())
+            return false;
+        if (from.operand_bit && to.bit < from.bit)
+            return false;
+        return get_delay_from_tmg_db(id_MULT18X18D_REGS_NONE, from.db_pin, id_P, delay);
+    } else if (cell->type == id_ALU54B) {
+        AluPort from = alu_port(this, fromPort), to = alu_port(this, toPort);
+        if (from.kind != AluPort::INPUT || to.kind != AluPort::OUTPUT || alu_input_registered(cell, from) ||
+            cell->aluInfo.clk[to.stages[0]] != IdString())
+            return false;
+        if (from.carry_ordered && to.bit != -1 && to.bit < from.bit)
+            return false;
+        return get_delay_from_tmg_db(id_ALU54B_REGS_NONE, from.db_pin, to.db_pin, delay);
     } else if (cell->type.in(id_IOLOGIC, id_SIOLOGIC)) {
         return false;
     } else {
@@ -1028,38 +1390,29 @@ TimingPortClass Arch::getPortTimingClass(const CellInfo *cell, IdString port, in
         }
         NPNR_ASSERT_FALSE_STR("no timing type for RAM port '" + port.str(this) + "'");
     } else if (cell->type == id_MULT18X18D) {
-        if (port.in(id_CLK0, id_CLK1, id_CLK2, id_CLK3))
+        MultPort p = mult_port(this, port);
+        if (p.kind == MultPort::CLOCK)
             return TMG_CLOCK_INPUT;
-        if (port.in(id_CE0, id_CE1, id_CE2, id_CE3, id_RST0, id_RST1, id_RST2, id_RST3, id_SIGNEDA, id_SIGNEDB)) {
-            if (cell->multInfo.is_clocked) {
-                clockInfoCount = 1;
-                return TMG_REGISTER_INPUT;
-            } else {
-                return TMG_COMB_INPUT;
-            }
-        }
-        std::string pname = port.str(this);
-        if (pname.size() > 1) {
-            if ((pname.front() == 'A' || pname.front() == 'B') && std::isdigit(pname.at(1))) {
-                if (cell->multInfo.is_clocked) {
-                    clockInfoCount = 1;
-                    return TMG_REGISTER_INPUT;
-                } else {
-                    return TMG_COMB_INPUT;
-                }
-            }
-            if ((pname.front() == 'P') && std::isdigit(pname.at(1))) {
-                if (cell->multInfo.is_clocked) {
-                    clockInfoCount = 1;
-                    return TMG_REGISTER_OUTPUT;
-                } else {
-                    return TMG_COMB_OUTPUT;
-                }
-            }
-        }
-        return TMG_IGNORE;
+        if (p.kind == MultPort::IGNORE)
+            return TMG_IGNORE;
+        clockInfoCount = int(get_mult_clocking(cell, port).size());
+        if (p.kind == MultPort::OUTPUT)
+            return clockInfoCount > 0 ? TMG_REGISTER_OUTPUT : TMG_COMB_OUTPUT;
+        if (clockInfoCount > 0)
+            return TMG_REGISTER_INPUT;
+        return p.kind == MultPort::INPUT ? TMG_COMB_INPUT : TMG_IGNORE;
     } else if (cell->type == id_ALU54B) {
-        return TMG_IGNORE; // FIXME
+        AluPort p = alu_port(this, port);
+        if (p.kind == AluPort::CLOCK)
+            return TMG_CLOCK_INPUT;
+        if (p.kind == AluPort::IGNORE)
+            return TMG_IGNORE;
+        clockInfoCount = int(get_alu_clocking(cell, port).size());
+        if (p.kind == AluPort::OUTPUT)
+            return clockInfoCount > 0 ? TMG_REGISTER_OUTPUT : TMG_COMB_OUTPUT;
+        if (clockInfoCount > 0)
+            return TMG_REGISTER_INPUT;
+        return p.kind == AluPort::INPUT ? TMG_COMB_INPUT : TMG_IGNORE;
     } else if (cell->type == id_EHXPLLL) {
         return TMG_IGNORE;
     } else if (cell->type.in(id_DCUA, id_EXTREFB, id_PCSCLKDIV)) {
@@ -1238,41 +1591,9 @@ TimingClockingInfo Arch::getPortClockingInfo(const CellInfo *cell, IdString port
             NPNR_ASSERT_FALSE("unknown DQSBUFM register port");
         }
     } else if (cell->type == id_MULT18X18D) {
-        std::string port_name = port.str(this);
-        // To keep the timing DB small, like signals (e.g. P[35:0] have been
-        // grouped. To look up the timing, we therefore need to map this port
-        // to the enclosing port group.
-        auto has_prefix = [](std::string base, std::string prefix) {
-            return base.compare(0, prefix.size(), prefix) == 0;
-        };
-        IdString port_group;
-        if (has_prefix(port_name, "A")) {
-            port_group = id_A;
-        } else if (has_prefix(port_name, "B")) {
-            port_group = id_B;
-        } else if (has_prefix(port_name, "P")) {
-            port_group = id_P;
-        } else if (has_prefix(port_name, "CE")) {
-            port_group = id_CE0;
-        } else if (has_prefix(port_name, "RST")) {
-            port_group = id_RST0;
-        } else if (has_prefix(port_name, "SIGNED")) {
-            // Both SIGNEDA and SIGNEDB exist in the DB, so can directly use these here
-            port_group = port;
-        } else {
-            NPNR_ASSERT_FALSE("Unknown MULT18X18D register port");
-        }
-
-        // If this port is clocked at all, it must be clocked from CLK0
-        IdString clock_id = id_CLK0;
-        info.clock_port = clock_id;
-        info.edge = RISING_EDGE;
-        if (cell->ports.at(port).type == PORT_OUT) {
-            bool is_path = get_delay_from_tmg_db(cell->multInfo.timing_id, clock_id, port_group, info.clockToQ);
-            NPNR_ASSERT(is_path);
-        } else {
-            get_setuphold_from_tmg_db(cell->multInfo.timing_id, clock_id, port_group, info.setup, info.hold);
-        }
+        info = get_mult_clocking(cell, port).at(index);
+    } else if (cell->type == id_ALU54B) {
+        info = get_alu_clocking(cell, port).at(index);
     }
     return info;
 }

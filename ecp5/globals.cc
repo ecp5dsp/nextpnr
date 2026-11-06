@@ -110,6 +110,9 @@ class Ecp5GlobalRouter
                     if (user.cell->type.in(id_IOLOGIC, id_SIOLOGIC))
                         clockCount[ni->name] += 10;
                 }
+                if (user.cell->type.in(id_MULT18X18D, id_ALU54B) &&
+                    user.port.in(id_CLK0, id_CLK1, id_CLK2, id_CLK3))
+                    clockCount[ni->name] += 5;
             }
             // log_info("clkcount %s: %d\n", ni->name.c_str(ctx),clockCount[ni->name]);
         }

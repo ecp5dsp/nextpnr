@@ -207,11 +207,41 @@ struct ArchCellInfo : BaseClusterInfo
         // configuration.
         IdString regmode_timing_id;
     } ramInfo;
+    enum MultReg : uint8_t
+    {
+        MULT_INPUTA,
+        MULT_INPUTB,
+        MULT_INPUTC,
+        MULT_PIPELINE,
+        MULT_OUTPUT,
+        MULT_REG_COUNT
+    };
     struct
     {
-        bool is_clocked;
-        IdString timing_id;
+        IdString clk[MULT_REG_COUNT];
+        bool uses_b, uses_c, uses_srib;
     } multInfo;
+
+    enum AluReg : uint8_t
+    {
+        ALU_INPUTC0,
+        ALU_INPUTC1,
+        ALU_INPUTCFB,
+        ALU_OPCODEIN_0,
+        ALU_OPCODEIN_1,
+        ALU_OPCODEOP0_0,
+        ALU_OPCODEOP0_1,
+        ALU_OPCODEOP1_0,
+        ALU_OPCODEOP1_1,
+        ALU_OUTPUT0,
+        ALU_OUTPUT1,
+        ALU_FLAG,
+        ALU_REG_COUNT
+    };
+    struct
+    {
+        IdString clk[ALU_REG_COUNT];
+    } aluInfo;
 };
 
 NEXTPNR_NAMESPACE_END

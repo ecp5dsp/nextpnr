@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import re
 import sys
 from os import path
 
@@ -439,11 +440,16 @@ def process_timing_data():
         speed_grade_pips[grade] = pip_class_delays
 
 
+dsp_pin_re = re.compile(r'_J[A-Z0-9]+_(MULT18|MULT9|ALU54|ALU24|PRADD18|PRADD9)$')
+
+
 def get_pip_class(wire_from, wire_to):
 
     if "FCO" in wire_from or "FCI" in wire_to:
         return pip_class_to_idx["zero"]
     if "F5" in wire_from or "FX" in wire_from or "FXA" in wire_to or "FXB" in wire_to:
+        return pip_class_to_idx["zero"]
+    if dsp_pin_re.search(wire_from) and dsp_pin_re.search(wire_to):
         return pip_class_to_idx["zero"]
 
     class_name = pip_classes.get_pip_class(wire_from, wire_to)
