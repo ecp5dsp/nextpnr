@@ -1318,6 +1318,43 @@ class Ecp5Packer
             }
         }
 
+        std::vector<CellInfo *> alus;
+        for (auto &cell : ctx->cells)
+            if (cell.second->type == id_ALU54B)
+                alus.push_back(cell.second.get());
+        for (CellInfo *ci : alus) {
+            NetInfo *cin0 = ci->ports.at(id_CIN0).net;
+            if (cin0 == nullptr || cin0->driver.cell == nullptr || cin0->driver.cell->type != id_ALU54B)
+                continue;
+            CellInfo *drv = cin0->driver.cell;
+            for (int i = 0; i < 54; i++) {
+                NetInfo *net = ci->ports.at(ctx->idf("CIN%d", i)).net;
+                if (net == nullptr || net->driver.cell != drv || net->driver.port != ctx->idf("R%d", i))
+                    log_error("ALU54B '%s' input CIN%d must be driven by R%d of ALU54B '%s'\n", ci->name.c_str(ctx), i, i,
+                              drv->name.c_str(ctx));
+            }
+            if (ci->attrs.count(id_BEL) != drv->attrs.count(id_BEL))
+                log_error("ALU54B '%s' cascades from ALU54B '%s': specify a fixed BEL for both or neither.\n",
+                          ci->name.c_str(ctx), drv->name.c_str(ctx));
+            if (ci->attrs.count(id_BEL))
+                continue;
+            if (drv->cluster != drv->name)
+                log_error("ALU54B '%s' cascades from '%s' into the next DSP block, which requires fixed BELs "
+                          "for all the ALU54Bs and MULT18X18Ds in the chain.\n",
+                          ci->name.c_str(ctx), drv->name.c_str(ctx));
+            std::vector<CellInfo *> moved = ci->constr_children;
+            moved.push_back(ci);
+            for (CellInfo *c : moved) {
+                c->cluster = drv->name;
+                c->constr_x += 4;
+                c->constr_z += 4;
+                drv->constr_children.push_back(c);
+            }
+            ci->constr_children.clear();
+            log_info("DSP: Constraining ALU54B '%s' to cascade from ALU54B '%s'\n", ci->name.c_str(ctx),
+                     drv->name.c_str(ctx));
+        }
+
         NetInfo *source_gnd = nullptr;
         for (CellInfo *ci : mults) {
             for (IdString port : {id_SOURCEA, id_SOURCEB}) {
