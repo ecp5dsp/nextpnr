@@ -1231,8 +1231,29 @@ class Ecp5Packer
     }
 
     // Pack DSPs
+    void check_dsp_capacity()
+    {
+        dict<IdString, int> cells, bels;
+        for (auto &cell : ctx->cells)
+            cells[cell.second->type]++;
+        for (BelId bel : ctx->getBels())
+            bels[ctx->getBelType(bel)]++;
+        auto n = [&](IdString t) { return cells.count(t) ? cells.at(t) : 0; };
+        auto halves = [](int count, int per_half) { return (count + per_half - 1) / per_half; };
+        int need18 = std::max({halves(n(id_MULT18X18D), 2), n(id_ALU54B), halves(n(id_PRADD18A), 2)});
+        int need9 = std::max({halves(n(id_MULT9X9D), 4), halves(n(id_ALU24B), 2), halves(n(id_PRADD9A), 4)});
+        int have = bels.count(id_ALU54B) ? bels.at(id_ALU54B) : 0;
+        if (need18 + need9 > have)
+            log_error("The design needs %d DSP halves, the device has %d: %d MULT18X18D, %d ALU54B and %d PRADD18A "
+                      "need %d (an ALU54B or two MULT18X18Ds each), %d MULT9X9D, %d ALU24B and %d PRADD9A need %d (two "
+                      "ALU24Bs or four MULT9X9Ds each).\n",
+                      need18 + need9, have, n(id_MULT18X18D), n(id_ALU54B), n(id_PRADD18A), need18, n(id_MULT9X9D),
+                      n(id_ALU24B), n(id_PRADD9A), need9);
+    }
+
     void pack_dsps()
     {
+        check_dsp_capacity();
         std::vector<CellInfo *> mults;
         std::vector<CellInfo *> pradds;
         std::vector<CellInfo *> alu24s;
@@ -1706,18 +1727,43 @@ class Ecp5Packer
                 return str_or_default(ci->params, ctx->id(port.str(ctx) + "MUX"), "0") == "0";
             return net->driver.cell != nullptr && net->driver.cell->type.in(id_GND, ctx->id("VLO"));
         };
-        for (CellInfo *ci : mults) {
+        std::vector<CellInfo *> all_mults = mults;
+        all_mults.insert(all_mults.end(), mult9s.begin(), mult9s.end());
+        for (CellInfo *ci : all_mults) {
             for (auto chain : {std::make_pair(id_SOURCEA, id_SRIA0), std::make_pair(id_SOURCEB, ctx->id("SRIB0"))}) {
                 if (chain.first == id_SOURCEB && !sourceb_shift(ci))
                     continue;
                 if (ci->ports.at(chain.second).net != nullptr || is_low(ci, chain.first))
                     continue;
-                log_warning("MULT18X18D '%s' %s can select its shift input %s, which is unconnected: it reads "
-                            "the neighbouring MULT18X18D's shift output, or 0 at the start of a chain.\n",
-                            ci->name.c_str(ctx), chain.first.c_str(ctx), chain.second.c_str(ctx));
+                log_warning("%s '%s' %s can select its shift input %s, which is unconnected: it reads "
+                            "the neighbouring %s's shift output, or 0 at the start of a chain.\n",
+                            ci->type.c_str(ctx), ci->name.c_str(ctx), chain.first.c_str(ctx), chain.second.c_str(ctx),
+                            ci->type.c_str(ctx));
             }
             if (str_or_default(ci->params, ctx->id("CAS_MATCH_REG"), "FALSE") == "TRUE")
-                log_warning("MULT18X18D '%s' CAS_MATCH_REG=TRUE has no effect on ECP5.\n", ci->name.c_str(ctx));
+                log_warning("%s '%s' CAS_MATCH_REG=TRUE has no effect on ECP5.\n", ci->type.c_str(ctx),
+                            ci->name.c_str(ctx));
+            if (str_or_default(ci->params, id_SOURCEB_MODE, "B_SHIFT") == "HIGHSPEED")
+                log_warning("%s '%s' SOURCEB_MODE=HIGHSPEED: B and C alternate on HIGHSPEED_CLK, whose paths aren't "
+                            "timed; it needs a clock related to the registers' (not checked).\n",
+                            ci->type.c_str(ctx), ci->name.c_str(ctx));
+        }
+        std::vector<CellInfo *> all_pradds = pradds;
+        all_pradds.insert(all_pradds.end(), pradd9s.begin(), pradd9s.end());
+        for (CellInfo *ci : all_pradds) {
+            if (pradd_sourcea_shift(ci) && ci->ports.at(id_SRIA0).net == nullptr && !is_low(ci, id_SOURCEA))
+                log_warning("%s '%s' SOURCEA can select its shift input SRIA0, which is unconnected: it reads the "
+                            "neighbouring %s's SROA, or 0 at the start of a chain.\n",
+                            ci->type.c_str(ctx), ci->name.c_str(ctx), ci->type.c_str(ctx));
+            if (str_or_default(ci->params, id_SOURCEB_MODE, "SHIFT") == "SHIFT" &&
+                ci->ports.at(ctx->id("SRIB0")).net == nullptr)
+                log_warning("%s '%s' SOURCEB_MODE=SHIFT (the default) takes its shift input SRIB0, which is "
+                            "unconnected: it reads the neighbouring %s's SROB, or 0 at the start of a chain.\n",
+                            ci->type.c_str(ctx), ci->name.c_str(ctx), ci->type.c_str(ctx));
+            if (str_or_default(ci->params, id_SOURCEA_MODE, "A_SHIFT") == "HIGHSPEED")
+                log_warning("%s '%s' SOURCEA_MODE=HIGHSPEED: A and C alternate on HIGHSPEED_CLK, whose paths aren't "
+                            "timed; it needs a clock related to the registers' (not checked).\n",
+                            ci->type.c_str(ctx), ci->name.c_str(ctx));
         }
     }
 
