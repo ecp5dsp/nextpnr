@@ -1470,7 +1470,10 @@ struct ECP5Bitgen
                           "low half's MULT9X9D to register C the same way.\n",
                           ci->name.c_str(ctx), ctx->nameOfBel(ci->bel));
         }
-        write_dsp_reg(ci, tg, dsp, "INPUTC", false, false);
+        if (high)
+            tg.config.add_enum(dsp + ".REG_INPUTC_CLK", str_or_default(ci->params, id_REG_INPUTC_CLK, "NONE"));
+        else
+            write_dsp_reg(ci, tg, dsp, "INPUTC", false, false);
         write_dsp_reg(ci, tg, dsp, "PIPELINE", true, true);
         std::string out_rst;
         {
@@ -1533,6 +1536,62 @@ struct ECP5Bitgen
             }
         }
 
+        tieoff_dsp_ports(ci);
+        cc.tilegroups.push_back(tg);
+    }
+
+    void write_pradd9(CellInfo *ci)
+    {
+        TileGroup tg;
+        Loc loc = ctx->getBelLocation(ci->bel);
+        tg.tiles = get_dsp_tiles(ci->bel);
+        int x = loc.z & 7;
+        bool high = loc.z >= 40;
+        std::string dsp = std::string(high ? "PRADD9H_" : "PRADD9L_") + std::to_string(x);
+        BelId mult_bel = ctx->getBelByLocation(Loc(loc.x, loc.y, loc.z - 16));
+        CellInfo *mult = ctx->getBoundBelCell(mult_bel);
+        NetInfo *po = nullptr;
+        for (int i = 0; i < 9 && po == nullptr; i++)
+            po = ci->getPort(ctx->idf("PO%d", i));
+        bool fed = false;
+        for (int i = 0; mult != nullptr && i < 9; i++)
+            fed |= po != nullptr && mult->getPort(ctx->idf("A%d", i)) == po;
+        if (!fed)
+            log_error("PRADD9A '%s' must be placed with the MULT9X9D it feeds (at %s), check the BEL attributes.\n",
+                      ci->name.c_str(ctx), ctx->nameOfBel(mult_bel));
+        for (auto &param : std::vector<std::pair<IdString, std::string>>{
+                     {id_REG_INPUTC_CLK, "NONE"}, {id_REG_INPUTC_CE, "CE0"}, {id_REG_INPUTC_RST, "RST0"},
+                     {id_CLK0_DIV, "ENABLED"}, {id_CLK1_DIV, "ENABLED"}, {id_CLK2_DIV, "ENABLED"},
+                     {id_CLK3_DIV, "ENABLED"}, {id_GSR, "ENABLED"}, {id_HIGHSPEED_CLK, "NONE"},
+                     {id_RESETMODE, "SYNC"}}) {
+            std::string pv = str_or_default(ci->params, param.first, param.second);
+            std::string mv = str_or_default(mult->params, param.first, param.second);
+            if (pv != mv)
+                log_error("PRADD9A '%s' %s=%s differs from its MULT9X9D '%s' %s=%s: they share this setting.\n",
+                          ci->name.c_str(ctx), param.first.c_str(ctx), pv.c_str(), mult->name.c_str(ctx),
+                          param.first.c_str(ctx), mv.c_str());
+        }
+        write_dsp_reg(ci, tg, dsp, "INPUTA", true, true);
+        write_dsp_reg(ci, tg, dsp, "INPUTB", true, true);
+        write_dsp_reg(ci, tg, dsp, "OPPRE", true, true);
+        tg.config.add_enum(dsp + ".RESETMODE", str_or_default(ci->params, id_RESETMODE, "SYNC"));
+        std::string sourcea_mode = str_or_default(ci->params, id_SOURCEA_MODE, "A_SHIFT");
+        tg.config.add_enum(dsp + ".SOURCEA_MODE", sourcea_mode);
+        tg.config.add_enum(dsp + ".SOURCEB_MODE", str_or_default(ci->params, id_SOURCEB_MODE, "SHIFT"));
+        tg.config.add_enum(dsp + ".SYMMETRY_MODE", str_or_default(ci->params, id_SYMMETRY_MODE, "DIRECT"));
+        std::string fb_mux = str_or_default(ci->params, id_FB_MUX, "SHIFT");
+        bool right = x == 1 || x == 5;
+        if (right != (fb_mux != "DISABLED"))
+            log_error("PRADD9A '%s' FB_MUX=%s at %s: the left pre-adders need DISABLED, the right ones SHIFT or "
+                      "SHIFT_BYPASS.\n",
+                      ci->name.c_str(ctx), fb_mux.c_str(), ctx->nameOfBel(ci->bel));
+        if (right)
+            tg.config.add_enum(dsp + ".FB_MUX", fb_mux);
+        bool sourcea_shift = sourcea_mode == "A_SHIFT" || sourcea_mode == "C_SHIFT";
+        tg.config.add_enum(dsp + ".SOURCEAMUX", ci->getPort(id_SOURCEA) != nullptr
+                                                        ? (sourcea_shift ? "SOURCEA" : "0")
+                                                        : str_or_default(ci->params, ctx->id("SOURCEAMUX"), "0"));
+        tg.config.add_enum(dsp + ".MODE", "PRADD9A");
         tieoff_dsp_ports(ci);
         cc.tilegroups.push_back(tg);
     }
@@ -1910,6 +1969,8 @@ struct ECP5Bitgen
                 write_mult9(ci);
             } else if (ci->type == id_ALU24B) {
                 write_alu24(ci);
+            } else if (ci->type == id_PRADD9A) {
+                write_pradd9(ci);
             } else if (ci->type == id_EHXPLLL) {
                 write_pll(ci);
             } else if (ci->type.in(id_IOLOGIC, id_SIOLOGIC)) {

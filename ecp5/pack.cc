@@ -1236,6 +1236,8 @@ class Ecp5Packer
         std::vector<CellInfo *> mults;
         std::vector<CellInfo *> pradds;
         std::vector<CellInfo *> alu24s;
+        std::vector<CellInfo *> mult9s;
+        std::vector<CellInfo *> pradd9s;
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
             if (ci->type == id_MULT18X18D) {
@@ -1277,6 +1279,7 @@ class Ecp5Packer
                     }
                 }
             } else if (ci->type == id_MULT9X9D) {
+                mult9s.push_back(ci);
                 for (auto sig : {"CLK", "CE", "RST"})
                     for (int i = 0; i < 4; i++)
                         autocreate_empty_port(ci, ctx->id(sig + std::to_string(i)));
@@ -1312,6 +1315,43 @@ class Ecp5Packer
                             n != nullptr && !n->users.empty())
                             log_error("MULT9X9D '%s' output %s%d is used, but it has no route to the fabric.\n",
                                       ci->name.c_str(ctx), port, i);
+            } else if (ci->type == id_PRADD9A) {
+                pradd9s.push_back(ci);
+                for (auto sig : {"CLK", "CE", "RST"})
+                    for (int i = 0; i < 4; i++)
+                        autocreate_empty_port(ci, ctx->id(sig + std::to_string(i)));
+                autocreate_empty_port(ci, id_SOURCEA);
+                autocreate_empty_port(ci, id_OPPRE);
+                for (auto port : {"PA", "PB", "C", "SRIA", "SRIB"})
+                    for (int i = 0; i < 9; i++)
+                        autocreate_empty_port(ci, ctx->id(port + std::to_string(i)));
+                for (auto port : {"SRIA", "SRIB"}) {
+                    for (int i = 0; i < 9; i++) {
+                        NetInfo *net = ci->getPort(ctx->id(port + std::to_string(i)));
+                        if (net == nullptr || net->driver.cell == nullptr || is_dsp_const(net))
+                            continue;
+                        std::string src = std::string("SRO") + port[3] + std::to_string(i);
+                        if (net->driver.cell->type != id_PRADD9A || net->driver.port != ctx->id(src))
+                            log_error("PRADD9A '%s' input %s%d is driven by '%s' port %s, but it can only be driven "
+                                      "by %s of another PRADD9A.\n",
+                                      ci->name.c_str(ctx), port, i, net->driver.cell->name.c_str(ctx),
+                                      net->driver.port.c_str(ctx), src.c_str());
+                    }
+                }
+                for (auto port : {"SROA", "SROB"}) {
+                    for (int i = 0; i < 9; i++) {
+                        NetInfo *net = ci->getPort(ctx->id(port + std::to_string(i)));
+                        if (net == nullptr)
+                            continue;
+                        std::string dst = std::string("SRI") + port[3] + std::to_string(i);
+                        for (auto &usr : net->users)
+                            if (usr.cell->type != id_PRADD9A || usr.port != ctx->id(dst))
+                                log_error("PRADD9A '%s' output %s%d drives '%s' port %s, but it can only drive %s of "
+                                          "another PRADD9A.\n",
+                                          ci->name.c_str(ctx), port, i, usr.cell->name.c_str(ctx),
+                                          usr.port.c_str(ctx), dst.c_str());
+                    }
+                }
             } else if (ci->type == id_ALU24B) {
                 alu24s.push_back(ci);
                 for (auto sig : {"CLK", "CE", "RST"})
@@ -1443,10 +1483,7 @@ class Ecp5Packer
         bool warned_dsp9 = false;
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
-            if (ci->type == id_PRADD9A)
-                log_error("%s '%s': the 9x9 DSP mode's %s isn't supported yet.\n", ci->type.c_str(ctx),
-                          ci->name.c_str(ctx), ci->type.c_str(ctx));
-            if (ci->type.in(id_MULT9X9D, id_ALU24B) && !warned_dsp9) {
+            if (ci->type.in(id_MULT9X9D, id_ALU24B, id_PRADD9A) && !warned_dsp9) {
                 log_warning("%s '%s': the 9x9 DSP mode isn't timed yet, its paths are ignored.\n",
                             ci->type.c_str(ctx), ci->name.c_str(ctx));
                 warned_dsp9 = true;
@@ -1570,14 +1607,98 @@ class Ecp5Packer
             log_info("DSP: Constraining PRADD18A '%s' to MULT18X18D '%s'\n", ci->name.c_str(ctx), mult->name.c_str(ctx));
         }
 
+        for (CellInfo *ci : pradd9s) {
+            CellInfo *mult = nullptr;
+            for (int i = 0; i < 9; i++) {
+                NetInfo *po = ci->getPort(ctx->idf("PO%d", i));
+                if (po == nullptr)
+                    continue;
+                for (auto &usr : po->users) {
+                    if (usr.cell->type != id_MULT9X9D || usr.port != ctx->idf("A%d", i) ||
+                        (mult != nullptr && usr.cell != mult))
+                        log_error("PRADD9A '%s' output PO%d drives '%s' port %s, but the pre-adder's PO can only drive A "
+                                  "of one MULT9X9D (PO%d to A%d).\n",
+                                  ci->name.c_str(ctx), i, usr.cell->name.c_str(ctx), usr.port.c_str(ctx), i, i);
+                    mult = usr.cell;
+                }
+            }
+            if (mult == nullptr)
+                log_error("PRADD9A '%s' output PO doesn't drive a MULT9X9D's A input, the only place it can go.\n",
+                          ci->name.c_str(ctx));
+            for (int i = 0; i < 9; i++) {
+                NetInfo *a = mult->getPort(ctx->idf("A%d", i));
+                if (a != nullptr && a != ci->getPort(ctx->idf("PO%d", i)))
+                    log_error("MULT9X9D '%s' input A%d must be driven by PO%d of its pre-adder '%s'.\n",
+                              mult->name.c_str(ctx), i, i, ci->name.c_str(ctx));
+            }
+            auto check_shared = [&](IdString pport, IdString mport) {
+                NetInfo *pn = ci->getPort(pport), *mn = mult->getPort(mport);
+                if (pport == id_SOURCEA) {
+                    if (mn == nullptr || is_dsp_const(mn) || (pradd_sourcea_shift(ci) && is_dsp_const(pn)))
+                        return;
+                    if (pn == nullptr && pradd_sourcea_shift(ci))
+                        return;
+                } else if (pn == nullptr || mn == nullptr) {
+                    return;
+                }
+                if (pn == mn)
+                    return;
+                if (is_dsp_const(pn) && is_dsp_const(mn) && dsp_const_value(pn) == dsp_const_value(mn))
+                    return;
+                log_error("PRADD9A '%s' input %s and MULT9X9D '%s' input %s share a CIB input, so they must be driven by "
+                          "the same signal.\n",
+                          ci->name.c_str(ctx), pport.c_str(ctx), mult->name.c_str(ctx), mport.c_str(ctx));
+            };
+            for (int i = 0; i < 9; i++) {
+                check_shared(ctx->idf("PB%d", i), ctx->idf("B%d", i));
+                check_shared(ctx->idf("C%d", i), ctx->idf("C%d", i));
+            }
+            check_shared(id_SOURCEA, id_SOURCEA);
+            if (mult->cluster != ClusterId()) {
+                CellInfo *alu = nullptr;
+                NetInfo *p0 = mult->getPort(id_P0);
+                for (auto &usr : p0 != nullptr ? p0->users : decltype(p0->users)())
+                    if (usr.cell->type == id_ALU24B)
+                        alu = usr.cell;
+                if (alu != nullptr) {
+                    bool left_mult = alu->getPort(id_MA0) == p0;
+                    bool disabled = str_or_default(ci->params, id_FB_MUX, "SHIFT") == "DISABLED";
+                    if (left_mult != disabled)
+                        log_error("PRADD9A '%s' feeds MULT9X9D '%s', which drives an ALU24B's %s input and so is in the "
+                                  "%s MULT18 site of its DSP half, where the pre-adder needs FB_MUX=%s.\n",
+                                  ci->name.c_str(ctx), mult->name.c_str(ctx), left_mult ? "MA" : "MB",
+                                  left_mult ? "left" : "right", left_mult ? "DISABLED" : "SHIFT or SHIFT_BYPASS");
+                }
+            }
+            if (ci->attrs.count(id_BEL) != mult->attrs.count(id_BEL))
+                log_error("PRADD9A '%s' feeds MULT9X9D '%s': specify a fixed BEL for both or neither.\n",
+                          ci->name.c_str(ctx), mult->name.c_str(ctx));
+            if (!ci->attrs.count(id_BEL)) {
+                if (mult->cluster == ClusterId()) {
+                    mult->cluster = mult->name;
+                    mult->constr_x = mult->constr_y = mult->constr_z = 0;
+                }
+                CellInfo *root = ctx->cells.at(mult->cluster).get();
+                bool is_root = root == mult;
+                ci->cluster = mult->cluster;
+                ci->constr_x = is_root ? 0 : mult->constr_x;
+                ci->constr_y = is_root ? 0 : mult->constr_y;
+                ci->constr_z = (is_root ? 0 : mult->constr_z) + 16;
+                root->constr_children.push_back(ci);
+            }
+            log_info("DSP: Constraining PRADD9A '%s' to MULT9X9D '%s'\n", ci->name.c_str(ctx), mult->name.c_str(ctx));
+        }
+
         NetInfo *source_gnd = nullptr;
         std::vector<CellInfo *> source_cells = mults;
         source_cells.insert(source_cells.end(), pradds.begin(), pradds.end());
+        source_cells.insert(source_cells.end(), mult9s.begin(), mult9s.end());
+        source_cells.insert(source_cells.end(), pradd9s.begin(), pradd9s.end());
         for (CellInfo *ci : source_cells) {
             for (IdString port : {id_SOURCEA, id_SOURCEB}) {
                 if (!ci->ports.count(port) || ci->ports.at(port).net != nullptr)
                     continue;
-                if (ci->type == id_PRADD18A ? pradd_sourcea_shift(ci) : (port == id_SOURCEA || sourceb_shift(ci)))
+                if (ci->type.in(id_PRADD18A, id_PRADD9A) ? pradd_sourcea_shift(ci) : (port == id_SOURCEA || sourceb_shift(ci)))
                     continue;
                 if (source_gnd == nullptr) {
                     CellInfo *gnd = ctx->createCell(ctx->id("$PACKER_DSP_SOURCE_GND"), id_GND);
