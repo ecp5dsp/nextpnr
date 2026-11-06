@@ -658,6 +658,9 @@ bool Arch::place()
         cfg.cellGroups.back().insert(id_MULT18X18D);
         cfg.cellGroups.back().insert(id_ALU54B);
         cfg.cellGroups.back().insert(id_PRADD18A);
+        for (auto &cell : cells)
+            if (cell.second->type.in(id_MULT9X9D, id_ALU24B, id_PRADD9A))
+                cfg.cellGroups.back().insert(cell.second->type);
 
         cfg.cellGroups.emplace_back();
         cfg.cellGroups.back().insert(id_TRELLIS_COMB);
@@ -1720,6 +1723,8 @@ TimingPortClass Arch::getPortTimingClass(const CellInfo *cell, IdString port, in
         if (clockInfoCount > 0)
             return TMG_REGISTER_INPUT;
         return p.kind == PraddPort::INPUT ? TMG_COMB_INPUT : TMG_IGNORE;
+    } else if (cell->type.in(id_MULT9X9D, id_ALU24B, id_PRADD9A)) {
+        return TMG_IGNORE;
     } else {
         log_error("cell type '%s' is unsupported (instantiated as '%s')\n", cell->type.c_str(this),
                   cell->name.c_str(this));

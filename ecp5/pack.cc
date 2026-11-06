@@ -1005,9 +1005,12 @@ class Ecp5Packer
                         uc->params[ctx->id(user.port.str(ctx) + "MUX")] = std::string(constval ? "1" : "0");
                     }
                     uc->ports[user.port].net = nullptr;
-                } else if (uc->type.in(id_ALU54B, id_MULT18X18D, id_PRADD18A)) {
+                } else if (uc->type == id_ALU24B && user.port == id_OPCINSEL) {
+                    uc->params[id_OPCINSEL] = std::string(constval ? "1" : "0");
+                    uc->ports[user.port].net = nullptr;
+                } else if (uc->type.in(id_ALU54B, id_MULT18X18D, id_PRADD18A, id_ALU24B, id_MULT9X9D, id_PRADD9A)) {
                     std::string port = user.port.str(ctx);
-                    bool alu = uc->type == id_ALU54B;
+                    bool alu = uc->type.in(id_ALU54B, id_ALU24B);
                     if (port.substr(0, 3) == "SRI" || port.substr(0, 2) == "MA" || port.substr(0, 2) == "MB" ||
                         port.substr(0, 3) == "CFB" || port.substr(0, 3) == "CIN" ||
                         (alu && port.substr(0, 6) == "SIGNED")) {
@@ -1016,7 +1019,7 @@ class Ecp5Packer
                                (alu && port.substr(0, 2) == "OP")) {
                         uc->params[ctx->id(port + "MUX")] = constval ? port : "INV";
                         uc->ports[user.port].net = nullptr;
-                    } else if (!alu && ((port == "SOURCEA" && (uc->type != id_PRADD18A || pradd_sourcea_shift(uc))) ||
+                    } else if (!alu && ((port == "SOURCEA" && (!uc->type.in(id_PRADD18A, id_PRADD9A) || pradd_sourcea_shift(uc))) ||
                                         (port == "SOURCEB" && sourceb_shift(uc)))) {
                         uc->params[ctx->id(port + "MUX")] = std::string(constval ? "1" : "0");
                         uc->ports[user.port].net = nullptr;
@@ -1272,6 +1275,42 @@ class Ecp5Packer
                                       ci->name.c_str(ctx), usr.cell->name.c_str(ctx), usr.port.c_str(ctx));
                     }
                 }
+            } else if (ci->type == id_MULT9X9D) {
+                for (auto sig : {"CLK", "CE", "RST"})
+                    for (int i = 0; i < 4; i++)
+                        autocreate_empty_port(ci, ctx->id(sig + std::to_string(i)));
+                for (auto sig : {"SIGNED", "SOURCE"})
+                    for (auto c : {"A", "B"})
+                        autocreate_empty_port(ci, ctx->id(sig + std::string(c)));
+                for (auto port : {"A", "B", "C", "SRIA", "SRIB"})
+                    for (int i = 0; i < 9; i++)
+                        autocreate_empty_port(ci, ctx->id(port + std::to_string(i)));
+                for (auto port : {"SRIA", "SRIB"}) {
+                    for (int i = 0; i < 9; i++) {
+                        NetInfo *net = ci->getPort(ctx->id(port + std::to_string(i)));
+                        if (net == nullptr || net->driver.cell == nullptr || is_dsp_const(net))
+                            continue;
+                        std::string src = std::string("SRO") + port[3] + std::to_string(i);
+                        if (net->driver.cell->type != id_MULT9X9D || net->driver.port != ctx->id(src))
+                            log_error("MULT9X9D '%s' input %s%d is driven by '%s' port %s, but it can only be driven "
+                                      "by %s of another MULT9X9D.\n",
+                                      ci->name.c_str(ctx), port, i, net->driver.cell->name.c_str(ctx),
+                                      net->driver.port.c_str(ctx), src.c_str());
+                    }
+                }
+                NetInfo *signedp = ci->getPort(id_SIGNEDP);
+                if (signedp != nullptr)
+                    for (auto &usr : signedp->users)
+                        if (usr.cell->type != id_ALU24B || !usr.port.in(id_SIGNEDIA, id_SIGNEDIB))
+                            log_error("MULT9X9D '%s' output SIGNEDP drives '%s' port %s, but it can only drive "
+                                      "ALU24B SIGNEDIA/SIGNEDIB.\n",
+                                      ci->name.c_str(ctx), usr.cell->name.c_str(ctx), usr.port.c_str(ctx));
+                for (auto port : {"ROA", "ROB", "ROC"})
+                    for (int i = 0; i < 9; i++)
+                        if (NetInfo *n = ci->getPort(ctx->id(port + std::to_string(i)));
+                            n != nullptr && !n->users.empty())
+                            log_error("MULT9X9D '%s' output %s%d is used, but it has no route to the fabric.\n",
+                                      ci->name.c_str(ctx), port, i);
             } else if (ci->type == id_ALU54B) {
                 for (auto sig : {"CLK", "CE", "RST"})
                     for (int i = 0; i < 4; i++)
@@ -1368,6 +1407,19 @@ class Ecp5Packer
                                           usr.port.c_str(ctx), dst.c_str());
                     }
                 }
+            }
+        }
+
+        bool warned_dsp9 = false;
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->type.in(id_ALU24B, id_PRADD9A))
+                log_error("%s '%s': the 9x9 DSP mode's %s isn't supported yet.\n", ci->type.c_str(ctx),
+                          ci->name.c_str(ctx), ci->type.c_str(ctx));
+            if (ci->type == id_MULT9X9D && !warned_dsp9) {
+                log_warning("MULT9X9D '%s': the 9x9 DSP mode isn't timed yet, its paths are ignored.\n",
+                            ci->name.c_str(ctx));
+                warned_dsp9 = true;
             }
         }
 

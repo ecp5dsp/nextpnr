@@ -331,6 +331,18 @@ struct ECP5Bitgen
         Loc loc = ctx->getBelLocation(bel);
 
         static const std::set<std::string> dsp8 = {"MIB_DSP8", "DSP_SPINE_UL0", "DSP_SPINE_UR0", "DSP_SPINE_UR1"};
+        if (ctx->getBelType(bel).in(id_MULT9X9D, id_ALU24B, id_PRADD9A)) {
+            int half = loc.z & 4, base = loc.x - (loc.z & 7) + half;
+            for (int i = 0; i < 5; i++) {
+                int n = half + i;
+                if (n == 8)
+                    tiles.push_back(ctx->get_tile_by_type_loc(loc.y, base + i, dsp8));
+                else
+                    tiles.push_back(ctx->get_tile_by_type_loc(loc.y, base + i, "MIB_DSP" + std::to_string(n)));
+                tiles.push_back(ctx->get_tile_by_type_loc(loc.y, base + i, "MIB2_DSP" + std::to_string(n)));
+            }
+            return tiles;
+        }
         if (ctx->getBelType(bel).in(id_MULT18X18D, id_PRADD18A)) {
             switch (loc.z & 7) {
             case 0:
@@ -508,8 +520,8 @@ struct ECP5Bitgen
                     tie_cib_signal(ctx->getBelPinWire(ci->bel, port.first), true);
                     continue;
                 }
-                if ((ci->type == id_MULT18X18D && port.first.in(id_SIGNEDA, id_SIGNEDB)) ||
-                    (ci->type == id_ALU54B && port.first.str(ctx).substr(0, 2) == "OP")) {
+                if ((ci->type.in(id_MULT18X18D, id_MULT9X9D) && port.first.in(id_SIGNEDA, id_SIGNEDB)) ||
+                    (ci->type.in(id_ALU54B, id_ALU24B) && port.first.str(ctx).substr(0, 2) == "OP")) {
                     tie_cib_signal(ctx->getBelPinWire(ci->bel, port.first), true);
                     continue;
                 }
@@ -1428,6 +1440,91 @@ struct ECP5Bitgen
         cc.tilegroups.push_back(tg);
     }
 
+    CellInfo *half_alu24(Loc loc, bool high)
+    {
+        int block_x = loc.x - (loc.z & 7), col = (loc.z & 4) + (high ? 3 : 2);
+        BelId bel = ctx->getBelByLocation(Loc(block_x + col, loc.y, (high ? 24 : 16) + col));
+        CellInfo *alu = bel != BelId() ? ctx->getBoundBelCell(bel) : nullptr;
+        return alu != nullptr && alu->type == id_ALU24B ? alu : nullptr;
+    }
+
+    void write_mult9(CellInfo *ci)
+    {
+        TileGroup tg;
+        Loc loc = ctx->getBelLocation(ci->bel);
+        tg.tiles = get_dsp_tiles(ci->bel);
+        int x = loc.z & 7;
+        bool high = loc.z >= 24;
+        std::string dsp = std::string(high ? "MULT9H_" : "MULT9L_") + std::to_string(x);
+        std::string m18 = "MULT18_" + std::to_string(x);
+        write_dsp_reg(ci, tg, dsp, "INPUTA", true, true);
+        write_dsp_reg(ci, tg, dsp, "INPUTB", true, true);
+        if (high && str_or_default(ci->params, id_REG_INPUTC_CLK, "NONE") != "NONE") {
+            CellInfo *lo = ctx->getBoundBelCell(ctx->getBelByLocation(Loc(loc.x, loc.y, 16 + x)));
+            bool same = lo != nullptr;
+            for (auto p : {id_REG_INPUTC_CLK, id_REG_INPUTC_CE, id_REG_INPUTC_RST})
+                same = same && str_or_default(lo->params, p, "") == str_or_default(ci->params, p, "");
+            if (!same)
+                log_error("MULT9X9D '%s' at %s: a registered C input in the high half of a MULT18 site needs the "
+                          "low half's MULT9X9D to register C the same way.\n",
+                          ci->name.c_str(ctx), ctx->nameOfBel(ci->bel));
+        }
+        write_dsp_reg(ci, tg, dsp, "INPUTC", false, false);
+        write_dsp_reg(ci, tg, dsp, "PIPELINE", true, true);
+        write_dsp_reg(ci, tg, dsp, "OUTPUT", false, x == 0 || x == 4);
+
+        for (auto clk : {"CLK0", "CLK1", "CLK2", "CLK3"})
+            tg.config.add_enum(dsp + "." + clk + "_DIV", str_or_default(ci->params, ctx->id(clk + std::string("_DIV")), "ENABLED"));
+        tg.config.add_enum(dsp + ".HIGHSPEED_CLK", str_or_default(ci->params, id_HIGHSPEED_CLK, "NONE"));
+        tg.config.add_enum(dsp + ".GSR", str_or_default(ci->params, id_GSR, "ENABLED"));
+        std::string sourceb_mode = str_or_default(ci->params, id_SOURCEB_MODE, "B_SHIFT");
+        tg.config.add_enum(dsp + ".SOURCEB_MODE", sourceb_mode);
+        tg.config.add_enum(dsp + ".RESETMODE", str_or_default(ci->params, id_RESETMODE, "SYNC"));
+        bool sourceb_shift = sourceb_mode == "B_SHIFT" || sourceb_mode == "C_SHIFT";
+        tg.config.add_enum(dsp + ".SOURCEAMUX", ci->getPort(id_SOURCEA) != nullptr
+                                                        ? "SOURCEA"
+                                                        : str_or_default(ci->params, ctx->id("SOURCEAMUX"), "0"));
+        tg.config.add_enum(dsp + ".SOURCEBMUX", ci->getPort(id_SOURCEB) != nullptr
+                                                        ? (sourceb_shift ? "SOURCEB" : "0")
+                                                        : str_or_default(ci->params, ctx->id("SOURCEBMUX"), "0"));
+        for (auto port : {"SIGNEDA", "SIGNEDB"})
+            tg.config.add_enum(dsp + "." + port + "MUX", ci->getPort(ctx->id(port)) != nullptr
+                                                             ? port
+                                                             : str_or_default(ci->params, ctx->id(std::string(port) + "MUX"), "INV"));
+        tg.config.add_enum(dsp + ".MODE", "MULT9X9D");
+
+        {
+            bool hi = x == 1 || x == 5;
+            CellInfo *alu = half_alu24(loc, hi);
+            bool cfb_used = false;
+            for (int i = 0; alu != nullptr && i < 24; i++)
+                cfb_used |= alu->getPort(ctx->idf("CFB%d", i)) != nullptr;
+            tg.config.add_enum("ALU54_" + std::to_string(x < 4 ? 3 : 7) + (hi ? ".CFBHI" : ".CFBLO"),
+                               cfb_used ? "ON" : "OFF");
+        }
+        bool to_alu = false;
+        for (int i = 0; i < 18; i++) {
+            NetInfo *p = ci->getPort(ctx->idf("P%d", i));
+            for (auto &usr : p != nullptr ? p->users : decltype(p->users)())
+                to_alu |= usr.cell->type == id_ALU24B;
+        }
+        if (str_or_default(ci->params, id_REG_OUTPUT_CLK, "NONE") == "NONE" && !to_alu)
+            tg.config.add_enum(dsp + ".CIBOUT_BYP", "ON");
+        tg.config.add_enum(x < 4 ? "DSP_LEFT.CIBOUT" : "DSP_RIGHT.CIBOUT", "ON");
+
+        for (auto port : {"CLK", "CE", "RST"}) {
+            for (int i = 0; i < 4; i++) {
+                std::string sig = port + std::to_string(i);
+                bool tied_rst = std::string(port) == "RST" && ci->getPort(ctx->id(sig)) == nullptr &&
+                                cib_signal_free(ctx->getBelPinWire(ci->bel, ctx->id(sig)));
+                tg.config.add_enum(m18 + "." + sig + "MUX", tied_rst ? "INV" : sig);
+            }
+        }
+
+        tieoff_dsp_ports(ci);
+        cc.tilegroups.push_back(tg);
+    }
+
     void write_alu54(CellInfo *ci)
     {
         TileGroup tg;
@@ -1763,6 +1860,8 @@ struct ECP5Bitgen
                 write_alu54(ci);
             } else if (ci->type == id_PRADD18A) {
                 write_pradd18(ci);
+            } else if (ci->type == id_MULT9X9D) {
+                write_mult9(ci);
             } else if (ci->type == id_EHXPLLL) {
                 write_pll(ci);
             } else if (ci->type.in(id_IOLOGIC, id_SIOLOGIC)) {
