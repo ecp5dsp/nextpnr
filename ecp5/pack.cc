@@ -1480,16 +1480,6 @@ class Ecp5Packer
             }
         }
 
-        bool warned_dsp9 = false;
-        for (auto &cell : ctx->cells) {
-            CellInfo *ci = cell.second.get();
-            if (ci->type.in(id_MULT9X9D, id_ALU24B, id_PRADD9A) && !warned_dsp9) {
-                log_warning("%s '%s': the 9x9 DSP mode isn't timed yet, its paths are ignored.\n",
-                            ci->type.c_str(ctx), ci->name.c_str(ctx));
-                warned_dsp9 = true;
-            }
-        }
-
         pack_alu24s(alu24s);
 
         std::vector<CellInfo *> alus;
@@ -3764,7 +3754,7 @@ void Arch::assign_arch_info_for_cell(CellInfo *ci)
         } else if (ci->ramInfo.is_output_a_registered && ci->ramInfo.is_output_b_registered) {
             ci->ramInfo.regmode_timing_id = id_DP16KD_REGMODE_A_OUTREG_REGMODE_B_OUTREG;
         }
-    } else if (ci->type == id_MULT18X18D) {
+    } else if (ci->type.in(id_MULT18X18D, id_MULT9X9D)) {
         static const char *regs[] = {"INPUTA", "INPUTB", "INPUTC", "PIPELINE", "OUTPUT"};
         static_assert(sizeof(regs) / sizeof(regs[0]) == ArchCellInfo::MULT_REG_COUNT, "MULT18X18D register list");
         for (int i = 0; i < ArchCellInfo::MULT_REG_COUNT; i++)
@@ -3773,7 +3763,7 @@ void Arch::assign_arch_info_for_cell(CellInfo *ci)
         ci->multInfo.uses_b = mode != "C_SHIFT";
         ci->multInfo.uses_c = mode != "B_SHIFT";
         ci->multInfo.uses_srib = mode == "B_SHIFT" || mode == "C_SHIFT";
-    } else if (ci->type == id_PRADD18A) {
+    } else if (ci->type.in(id_PRADD18A, id_PRADD9A)) {
         static const char *regs[] = {"INPUTA", "INPUTB", "INPUTC", "OPPRE"};
         static_assert(sizeof(regs) / sizeof(regs[0]) == ArchCellInfo::PRADD_REG_COUNT, "PRADD18A register list");
         for (int i = 0; i < ArchCellInfo::PRADD_REG_COUNT; i++)
@@ -3796,6 +3786,13 @@ void Arch::assign_arch_info_for_cell(CellInfo *ci)
         static_assert(sizeof(regs) / sizeof(regs[0]) == ArchCellInfo::ALU_REG_COUNT, "ALU54B register list");
         for (int i = 0; i < ArchCellInfo::ALU_REG_COUNT; i++)
             ci->aluInfo.clk[i] = get_dsp_clock(ci, regs[i]);
+    } else if (ci->type == id_ALU24B) {
+        for (int i = 0; i < ArchCellInfo::ALU_REG_COUNT; i++)
+            ci->aluInfo.clk[i] = IdString();
+        ci->aluInfo.clk[ArchCellInfo::ALU_OPCODEOP0_0] = get_dsp_clock(ci, "OPCODE_0");
+        ci->aluInfo.clk[ArchCellInfo::ALU_OPCODEOP0_1] = get_dsp_clock(ci, "OPCODE_1");
+        ci->aluInfo.clk[ArchCellInfo::ALU_OUTPUT0] = ci->aluInfo.clk[ArchCellInfo::ALU_OUTPUT1] = get_dsp_clock(ci, "OUTPUT");
+        ci->aluInfo.clk[ArchCellInfo::ALU_INPUTCFB] = get_dsp_clock(ci, "INPUTCFB");
     }
 }
 

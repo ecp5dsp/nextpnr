@@ -927,7 +927,7 @@ struct AluPort
     ArchCellInfo::AluReg stages[2] = {};
 };
 
-AluPort alu_port(const Arch *arch, IdString port)
+AluPort alu_port(const Arch *arch, IdString port, bool alu24 = false)
 {
     AluPort p;
     const std::string &name = port.str(arch);
@@ -946,6 +946,10 @@ AluPort alu_port(const Arch *arch, IdString port)
     } else if (bus == "CE" || bus == "RST") {
         p.kind = AluPort::CTRL;
         p.db_pin = bus == "CE" ? id_CE0 : id_RST0;
+    } else if (alu24 && port == id_OPADDNSUB) {
+        p.kind = AluPort::INPUT;
+        p.db_pin = port;
+        set_stages({ArchCellInfo::ALU_OPCODEOP0_0, ArchCellInfo::ALU_OPCODEOP0_1});
     } else if (bus == "OP") {
         p.kind = AluPort::INPUT;
         p.db_pin = port;
@@ -971,6 +975,7 @@ AluPort alu_port(const Arch *arch, IdString port)
     } else if (bus == "CIN") {
         p.kind = AluPort::INPUT;
         p.db_pin = id_CIN;
+        p.carry_ordered = alu24;
     } else if (port.in(id_SIGNEDIA, id_SIGNEDIB)) {
         p.kind = AluPort::INPUT;
         p.db_pin = port;
@@ -986,8 +991,23 @@ AluPort alu_port(const Arch *arch, IdString port)
     return p;
 }
 
-IdString alu_stage_timing_id(ArchCellInfo::AluReg stage)
+IdString alu_stage_timing_id(ArchCellInfo::AluReg stage, bool alu24 = false)
 {
+    if (alu24) {
+        switch (stage) {
+        case ArchCellInfo::ALU_INPUTCFB:
+            return id_ALU24B_REGS_NONE;
+        case ArchCellInfo::ALU_OPCODEOP0_0:
+            return id_ALU24B_REGS_OPIN;
+        case ArchCellInfo::ALU_OPCODEOP0_1:
+            return id_ALU24B_REGS_OPPIPE;
+        case ArchCellInfo::ALU_OUTPUT0:
+        case ArchCellInfo::ALU_OUTPUT1:
+            return id_ALU24B_REGS_OUTPUT;
+        default:
+            NPNR_ASSERT_FALSE("bad ALU24B register stage");
+        }
+    }
     switch (stage) {
     case ArchCellInfo::ALU_INPUTC0:
     case ArchCellInfo::ALU_INPUTC1:
@@ -1137,16 +1157,29 @@ bool Arch::add_dsp_clocking(std::vector<TimingClockingInfo> &infos, IdString clo
     return true;
 }
 
+struct MultTimingIds
+{
+    IdString none, input, pipeline, output;
+};
+
+static MultTimingIds mult_timing_ids(IdString type)
+{
+    if (type == id_MULT9X9D)
+        return {id_MULT9X9D_REGS_NONE, id_MULT9X9D_REGS_INPUT, id_MULT9X9D_REGS_PIPELINE, id_MULT9X9D_REGS_OUTPUT};
+    return {id_MULT18X18D_REGS_NONE, id_MULT18X18D_REGS_INPUT, id_MULT18X18D_REGS_PIPELINE, id_MULT18X18D_REGS_OUTPUT};
+}
+
 std::vector<TimingClockingInfo> Arch::get_mult_clocking(const CellInfo *cell, IdString port) const
 {
     std::vector<TimingClockingInfo> infos;
+    const MultTimingIds t = mult_timing_ids(cell->type);
     const auto &clk = cell->multInfo.clk;
     MultPort p = mult_port(this, port);
     IdString pipe = clk[ArchCellInfo::MULT_PIPELINE], out = clk[ArchCellInfo::MULT_OUTPUT];
     if (p.kind == MultPort::CTRL) {
         for (int s = 0; s < ArchCellInfo::MULT_REG_COUNT; s++) {
             if (clk[s] != IdString()) {
-                add_dsp_clocking(infos, clk[s], id_MULT18X18D_REGS_INPUT, p.db_pin, false);
+                add_dsp_clocking(infos, clk[s], t.input, p.db_pin, false);
                 break;
             }
         }
@@ -1156,23 +1189,23 @@ std::vector<TimingClockingInfo> Arch::get_mult_clocking(const CellInfo *cell, Id
                 add_dsp_clocking(infos, clock, timing_id, p.fallback, false);
         };
         if (clk[p.stage] != IdString())
-            add_setup(clk[p.stage], id_MULT18X18D_REGS_INPUT);
+            add_setup(clk[p.stage], t.input);
         else if (pipe != IdString())
-            add_setup(pipe, id_MULT18X18D_REGS_PIPELINE);
+            add_setup(pipe, t.pipeline);
         else if (out != IdString())
-            add_setup(out, id_MULT18X18D_REGS_OUTPUT);
+            add_setup(out, t.output);
     } else if (p.kind == MultPort::OUTPUT && p.db_pin == id_P) {
         if (out != IdString()) {
-            add_dsp_clocking(infos, out, id_MULT18X18D_REGS_OUTPUT, id_P, true);
+            add_dsp_clocking(infos, out, t.output, id_P, true);
         } else if (pipe != IdString()) {
-            add_dsp_clocking(infos, pipe, id_MULT18X18D_REGS_PIPELINE, id_P, true);
+            add_dsp_clocking(infos, pipe, t.pipeline, id_P, true);
         } else {
             for (auto s : {ArchCellInfo::MULT_INPUTA, ArchCellInfo::MULT_INPUTB, ArchCellInfo::MULT_INPUTC})
                 if (clk[s] != IdString())
-                    add_dsp_clocking(infos, clk[s], id_MULT18X18D_REGS_INPUT, id_P, true);
+                    add_dsp_clocking(infos, clk[s], t.input, id_P, true);
         }
     } else if (p.kind == MultPort::OUTPUT && p.stage != ArchCellInfo::MULT_REG_COUNT && clk[p.stage] != IdString()) {
-        add_dsp_clocking(infos, clk[p.stage], id_MULT18X18D_REGS_INPUT, p.db_pin, true);
+        add_dsp_clocking(infos, clk[p.stage], t.input, p.db_pin, true);
     }
     return infos;
 }
@@ -1354,12 +1387,15 @@ PraddPaths pradd_paths(const CellInfo *cell)
     return r;
 }
 
-const IdString pradd_stage_timing_id[ArchCellInfo::PRADD_REG_COUNT] = {
+const IdString pradd18_stage_timing_id[ArchCellInfo::PRADD_REG_COUNT] = {
         id_PRADD18A_REGS_INPUTA, id_PRADD18A_REGS_INPUTB, id_PRADD18A_REGS_INPUTC, id_PRADD18A_REGS_OPPRE};
+const IdString pradd9_stage_timing_id[ArchCellInfo::PRADD_REG_COUNT] = {
+        id_PRADD9A_REGS_INPUTA, id_PRADD9A_REGS_INPUTB, id_PRADD9A_REGS_INPUTC, id_PRADD9A_REGS_OPPRE};
 }
 
 std::vector<TimingClockingInfo> Arch::get_pradd_clocking(const CellInfo *cell, IdString port) const
 {
+    const IdString *pradd_stage_timing_id = cell->type == id_PRADD9A ? pradd9_stage_timing_id : pradd18_stage_timing_id;
     std::vector<TimingClockingInfo> infos;
     const auto &clk = cell->praddInfo.clk;
     PraddPort p = pradd_port(this, port);
@@ -1391,9 +1427,10 @@ std::vector<TimingClockingInfo> Arch::get_alu_clocking(const CellInfo *cell, IdS
 {
     std::vector<TimingClockingInfo> infos;
     const auto &clk = cell->aluInfo.clk;
-    AluPort p = alu_port(this, port);
+    bool alu24 = cell->type == id_ALU24B;
+    AluPort p = alu_port(this, port, alu24);
     auto add = [&](ArchCellInfo::AluReg stage, IdString db_pin, bool is_output) {
-        add_dsp_clocking(infos, clk[stage], alu_stage_timing_id(stage), db_pin, is_output);
+        add_dsp_clocking(infos, clk[stage], alu_stage_timing_id(stage, alu24), db_pin, is_output);
     };
     static const ArchCellInfo::AluReg out_stages[] = {ArchCellInfo::ALU_OUTPUT0, ArchCellInfo::ALU_OUTPUT1,
                                                        ArchCellInfo::ALU_FLAG};
@@ -1408,7 +1445,7 @@ std::vector<TimingClockingInfo> Arch::get_alu_clocking(const CellInfo *cell, IdS
         int first = -1;
         bool input_side = false;
         for (int s = 0; s < ArchCellInfo::ALU_REG_COUNT; s++) {
-            if (clk[s] == IdString())
+            if (clk[s] == IdString() || (alu24 && s == ArchCellInfo::ALU_INPUTCFB))
                 continue;
             if (first == -1)
                 first = s;
@@ -1425,8 +1462,16 @@ std::vector<TimingClockingInfo> Arch::get_alu_clocking(const CellInfo *cell, IdS
                                                            clk[ArchCellInfo::ALU_OUTPUT1] != IdString()
                                                    ? id_ALU54B_REGS_OUTPUT
                                                    : id_ALU54B_REGS_FLAG);
-        if (lookup_setuphold_from_tmg_db(timing_id, id_CLK0, p.db_pin, info.setup, info.hold))
+        if (alu24)
+            timing_id = input_side ? id_ALU24B_REGS_OPIN : id_ALU24B_REGS_OUTPUT;
+        if (lookup_setuphold_from_tmg_db(timing_id, id_CLK0, p.db_pin, info.setup, info.hold)) {
+            DelayPair setup, hold;
+            if (alu24 && input_side && clk[ArchCellInfo::ALU_OUTPUT0] != IdString() &&
+                lookup_setuphold_from_tmg_db(id_ALU24B_REGS_OUTPUT, id_CLK0, p.db_pin, setup, hold))
+                info.hold = DelayPair(std::min(info.hold.min_delay, hold.min_delay),
+                                      std::min(info.hold.max_delay, hold.max_delay));
             infos.push_back(info);
+        }
     } else if (p.kind == AluPort::INPUT) {
         for (int i = 0; i < p.n_stages; i++) {
             if (clk[p.stages[i]] != IdString()) {
@@ -1491,28 +1536,30 @@ bool Arch::getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort
         return false;
     } else if (cell->type == id_DP16KD) {
         return false;
-    } else if (cell->type == id_MULT18X18D) {
+    } else if (cell->type.in(id_MULT18X18D, id_MULT9X9D)) {
+        const MultTimingIds t = mult_timing_ids(cell->type);
         MultPort from = mult_port(this, fromPort), to = mult_port(this, toPort);
         if (from.kind != MultPort::INPUT || to.kind != MultPort::OUTPUT)
             return false;
         const auto &clk = cell->multInfo.clk;
         if (to.db_pin == id_SIGNEDP)
             return from.db_pin.in(id_SIGNEDA, id_SIGNEDB) &&
-                   get_delay_from_tmg_db(id_MULT18X18D_REGS_NONE, from.db_pin, to.db_pin, delay);
+                   get_delay_from_tmg_db(t.none, from.db_pin, to.db_pin, delay);
         if (!mult_input_used(cell, from) || clk[from.stage] != IdString())
             return false;
         if (to.db_pin.in(id_ROA, id_ROB))
             return from.db_pin == (to.db_pin == id_ROA ? id_A : id_B) &&
-                   get_delay_from_tmg_db(id_MULT18X18D_REGS_NONE, from.db_pin, to.db_pin, delay);
+                   get_delay_from_tmg_db(t.none, from.db_pin, to.db_pin, delay);
         if (to.db_pin.in(id_SROA, id_SROB))
             return from.side == to.side && !from.db_pin.in(id_SIGNEDA, id_SIGNEDB) &&
-                   get_delay_from_tmg_db(id_MULT18X18D_REGS_NONE, from.db_pin, to.db_pin, delay);
+                   get_delay_from_tmg_db(t.none, from.db_pin, to.db_pin, delay);
         if (clk[ArchCellInfo::MULT_PIPELINE] != IdString() || clk[ArchCellInfo::MULT_OUTPUT] != IdString())
             return false;
         if (from.operand_bit && to.bit < from.bit)
             return false;
-        return get_delay_from_tmg_db(id_MULT18X18D_REGS_NONE, from.db_pin, id_P, delay);
-    } else if (cell->type == id_PRADD18A) {
+        return get_delay_from_tmg_db(t.none, from.db_pin, id_P, delay);
+    } else if (cell->type.in(id_PRADD18A, id_PRADD9A)) {
+        IdString none = cell->type == id_PRADD9A ? id_PRADD9A_REGS_NONE : none;
         PraddPort from = pradd_port(this, fromPort), to = pradd_port(this, toPort);
         if (from.kind != PraddPort::INPUT || to.kind != PraddPort::OUTPUT)
             return false;
@@ -1526,17 +1573,18 @@ bool Arch::getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort
             return false;
         if (from.bit != -1 && to.bit < from.bit)
             return false;
-        if (get_delay_from_tmg_db(id_PRADD18A_REGS_NONE, from.db_pin, to.db_pin, delay))
+        if (get_delay_from_tmg_db(none, from.db_pin, to.db_pin, delay))
             return true;
-        return to.index == PRADD_SROB && get_delay_from_tmg_db(id_PRADD18A_REGS_NONE, from.db_pin, id_SROA, delay);
-    } else if (cell->type == id_ALU54B) {
-        AluPort from = alu_port(this, fromPort), to = alu_port(this, toPort);
+        return to.index == PRADD_SROB && get_delay_from_tmg_db(none, from.db_pin, id_SROA, delay);
+    } else if (cell->type.in(id_ALU54B, id_ALU24B)) {
+        bool alu24 = cell->type == id_ALU24B;
+        AluPort from = alu_port(this, fromPort, alu24), to = alu_port(this, toPort, alu24);
         if (from.kind != AluPort::INPUT || to.kind != AluPort::OUTPUT || alu_input_registered(cell, from) ||
             cell->aluInfo.clk[to.stages[0]] != IdString())
             return false;
         if (from.carry_ordered && to.bit != -1 && to.bit < from.bit)
             return false;
-        return get_delay_from_tmg_db(id_ALU54B_REGS_NONE, from.db_pin, to.db_pin, delay);
+        return get_delay_from_tmg_db(alu24 ? id_ALU24B_REGS_NONE : id_ALU54B_REGS_NONE, from.db_pin, to.db_pin, delay);
     } else if (cell->type.in(id_IOLOGIC, id_SIOLOGIC)) {
         return false;
     } else {
@@ -1616,7 +1664,7 @@ TimingPortClass Arch::getPortTimingClass(const CellInfo *cell, IdString port, in
             return (cell->ports.at(port).type == PORT_OUT) ? TMG_REGISTER_OUTPUT : TMG_REGISTER_INPUT;
         }
         NPNR_ASSERT_FALSE_STR("no timing type for RAM port '" + port.str(this) + "'");
-    } else if (cell->type == id_MULT18X18D) {
+    } else if (cell->type.in(id_MULT18X18D, id_MULT9X9D)) {
         MultPort p = mult_port(this, port);
         if (p.kind == MultPort::CLOCK)
             return TMG_CLOCK_INPUT;
@@ -1628,8 +1676,8 @@ TimingPortClass Arch::getPortTimingClass(const CellInfo *cell, IdString port, in
         if (clockInfoCount > 0)
             return TMG_REGISTER_INPUT;
         return p.kind == MultPort::INPUT ? TMG_COMB_INPUT : TMG_IGNORE;
-    } else if (cell->type == id_ALU54B) {
-        AluPort p = alu_port(this, port);
+    } else if (cell->type.in(id_ALU54B, id_ALU24B)) {
+        AluPort p = alu_port(this, port, cell->type == id_ALU24B);
         if (p.kind == AluPort::CLOCK)
             return TMG_CLOCK_INPUT;
         if (p.kind == AluPort::IGNORE)
@@ -1707,7 +1755,7 @@ TimingPortClass Arch::getPortTimingClass(const CellInfo *cell, IdString port, in
         return (cell->ports.at(port).type == PORT_OUT) ? TMG_COMB_OUTPUT : TMG_COMB_INPUT;
     } else if (cell->type.in(id_GND, id_VCC)) {
         return TMG_IGNORE;
-    } else if (cell->type == id_PRADD18A) {
+    } else if (cell->type.in(id_PRADD18A, id_PRADD9A)) {
         PraddPort p = pradd_port(this, port);
         if (p.kind == PraddPort::CLOCK)
             return TMG_CLOCK_INPUT;
@@ -1719,8 +1767,6 @@ TimingPortClass Arch::getPortTimingClass(const CellInfo *cell, IdString port, in
         if (clockInfoCount > 0)
             return TMG_REGISTER_INPUT;
         return p.kind == PraddPort::INPUT ? TMG_COMB_INPUT : TMG_IGNORE;
-    } else if (cell->type.in(id_MULT9X9D, id_ALU24B, id_PRADD9A)) {
-        return TMG_IGNORE;
     } else {
         log_error("cell type '%s' is unsupported (instantiated as '%s')\n", cell->type.c_str(this),
                   cell->name.c_str(this));
@@ -1831,11 +1877,11 @@ TimingClockingInfo Arch::getPortClockingInfo(const CellInfo *cell, IdString port
         } else {
             NPNR_ASSERT_FALSE("unknown DQSBUFM register port");
         }
-    } else if (cell->type == id_MULT18X18D) {
+    } else if (cell->type.in(id_MULT18X18D, id_MULT9X9D)) {
         info = get_mult_clocking(cell, port).at(index);
-    } else if (cell->type == id_PRADD18A) {
+    } else if (cell->type.in(id_PRADD18A, id_PRADD9A)) {
         info = get_pradd_clocking(cell, port).at(index);
-    } else if (cell->type == id_ALU54B) {
+    } else if (cell->type.in(id_ALU54B, id_ALU24B)) {
         info = get_alu_clocking(cell, port).at(index);
     }
     return info;
