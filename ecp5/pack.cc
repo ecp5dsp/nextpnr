@@ -986,7 +986,13 @@ class Ecp5Packer
                     }
                     uc->ports[user.port].net = nullptr;
                 } else if (uc->type.in(id_ALU54B, id_MULT18X18D)) {
-                    if (user.port.str(ctx).substr(0, 3) == "CLK" || user.port.str(ctx).substr(0, 2) == "CE" ||
+                    std::string port = user.port.str(ctx);
+                    bool alu = uc->type == id_ALU54B;
+                    if (port.substr(0, 3) == "SRI" || port.substr(0, 2) == "MA" || port.substr(0, 2) == "MB" ||
+                        port.substr(0, 3) == "CFB" || port.substr(0, 3) == "CIN" ||
+                        (alu && port.substr(0, 6) == "SIGNED")) {
+                        uc->ports[user.port].net = nullptr;
+                    } else if (user.port.str(ctx).substr(0, 3) == "CLK" || user.port.str(ctx).substr(0, 2) == "CE" ||
                         user.port.str(ctx).substr(0, 3) == "RST" || user.port.str(ctx).substr(0, 3) == "SRO" ||
                         user.port.str(ctx).substr(0, 3) == "SRI" || user.port.str(ctx).substr(0, 2) == "RO" ||
                         user.port.str(ctx).substr(0, 2) == "MA" || user.port.str(ctx).substr(0, 2) == "MB" ||
@@ -1196,9 +1202,11 @@ class Ecp5Packer
     // Pack DSPs
     void pack_dsps()
     {
+        std::vector<CellInfo *> mults;
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
             if (ci->type == id_MULT18X18D) {
+                mults.push_back(ci);
                 // Add ports, even if disconnected, to ensure correct tie-offs
                 for (auto sig : {"CLK", "CE", "RST"})
                     for (int i = 0; i < 4; i++)
@@ -1262,6 +1270,21 @@ class Ecp5Packer
 
                 // Check existance of, and connectivity to, each MULT.
                 check_alu(ci, mult_a, mult_b);
+            }
+        }
+
+        NetInfo *source_gnd = nullptr;
+        for (CellInfo *ci : mults) {
+            for (IdString port : {id_SOURCEA, id_SOURCEB}) {
+                if (ci->ports.at(port).net != nullptr)
+                    continue;
+                if (source_gnd == nullptr) {
+                    CellInfo *gnd = ctx->createCell(ctx->id("$PACKER_DSP_SOURCE_GND"), id_GND);
+                    gnd->addOutput(id_Z);
+                    source_gnd = ctx->createNet(ctx->id("$PACKER_DSP_SOURCE_GND_NET"));
+                    gnd->connectPort(id_Z, source_gnd);
+                }
+                ci->connectPort(port, source_gnd);
             }
         }
     }
