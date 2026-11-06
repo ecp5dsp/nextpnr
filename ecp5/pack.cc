@@ -1235,6 +1235,7 @@ class Ecp5Packer
     {
         std::vector<CellInfo *> mults;
         std::vector<CellInfo *> pradds;
+        std::vector<CellInfo *> alu24s;
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
             if (ci->type == id_MULT18X18D) {
@@ -1311,6 +1312,35 @@ class Ecp5Packer
                             n != nullptr && !n->users.empty())
                             log_error("MULT9X9D '%s' output %s%d is used, but it has no route to the fabric.\n",
                                       ci->name.c_str(ctx), port, i);
+            } else if (ci->type == id_ALU24B) {
+                alu24s.push_back(ci);
+                for (auto sig : {"CLK", "CE", "RST"})
+                    for (int i = 0; i < 4; i++)
+                        autocreate_empty_port(ci, ctx->id(sig + std::to_string(i)));
+                autocreate_empty_port(ci, id_SIGNEDIA);
+                autocreate_empty_port(ci, id_SIGNEDIB);
+                autocreate_empty_port(ci, id_OPADDNSUB);
+                for (auto port : {"MA", "MB"})
+                    for (int i = 0; i < 18; i++)
+                        autocreate_empty_port(ci, ctx->id(port + std::to_string(i)));
+                for (auto port : {"CIN", "CFB"})
+                    for (int i = 0; i < 24; i++)
+                        autocreate_empty_port(ci, ctx->id(port + std::to_string(i)));
+                NetInfo *cinsel = ci->getPort(id_OPCINSEL);
+                if (cinsel != nullptr && !is_dsp_const(cinsel))
+                    log_error("ALU24B '%s' input OPCINSEL must be a constant (it's a setting).\n", ci->name.c_str(ctx));
+                for (int i = 0; i < 24; i++) {
+                    NetInfo *net = ci->getPort(ctx->idf("CFB%d", i));
+                    if (net == nullptr || net->driver.cell == nullptr || is_dsp_const(net))
+                        continue;
+                    if (net->driver.cell->type != id_ALU24B || net->driver.port != ctx->idf("R%d", i))
+                        log_error("ALU24B '%s' input CFB%d is driven by '%s' port %s, but it can only be driven by R%d "
+                                  "of this or the next cascaded ALU24B.\n",
+                                  ci->name.c_str(ctx), i, net->driver.cell->name.c_str(ctx), net->driver.port.c_str(ctx), i);
+                    if (str_or_default(ci->params, id_REG_INPUTCFB_CLK, "NONE") == "NONE")
+                        log_error("ALU24B '%s' input CFB%d is driven, which needs REG_INPUTCFB_CLK set.\n",
+                                  ci->name.c_str(ctx), i);
+                }
             } else if (ci->type == id_ALU54B) {
                 for (auto sig : {"CLK", "CE", "RST"})
                     for (int i = 0; i < 4; i++)
@@ -1413,15 +1443,17 @@ class Ecp5Packer
         bool warned_dsp9 = false;
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
-            if (ci->type.in(id_ALU24B, id_PRADD9A))
+            if (ci->type == id_PRADD9A)
                 log_error("%s '%s': the 9x9 DSP mode's %s isn't supported yet.\n", ci->type.c_str(ctx),
                           ci->name.c_str(ctx), ci->type.c_str(ctx));
-            if (ci->type == id_MULT9X9D && !warned_dsp9) {
-                log_warning("MULT9X9D '%s': the 9x9 DSP mode isn't timed yet, its paths are ignored.\n",
-                            ci->name.c_str(ctx));
+            if (ci->type.in(id_MULT9X9D, id_ALU24B) && !warned_dsp9) {
+                log_warning("%s '%s': the 9x9 DSP mode isn't timed yet, its paths are ignored.\n",
+                            ci->type.c_str(ctx), ci->name.c_str(ctx));
                 warned_dsp9 = true;
             }
         }
+
+        pack_alu24s(alu24s);
 
         std::vector<CellInfo *> alus;
         for (auto &cell : ctx->cells)
@@ -1579,6 +1611,111 @@ class Ecp5Packer
     }
 
     // Check ALU54B is correctly connected to two MULT18X18Ds.
+    void pack_alu24s(const std::vector<CellInfo *> &alus)
+    {
+        dict<IdString, bool> high;
+        std::map<NetInfo *, int> op_count;
+        std::function<bool(CellInfo *)> is_high = [&](CellInfo *ci) -> bool {
+            if (high.count(ci->name))
+                return high.at(ci->name);
+            bool h;
+            if (ci->attrs.count(id_BEL)) {
+                BelId bel = ctx->getBelByNameStr(ci->attrs.at(id_BEL).as_string());
+                if (bel == BelId() || ctx->getBelType(bel) != id_ALU24B)
+                    log_error("ALU24B '%s' has an invalid BEL attribute.\n", ci->name.c_str(ctx));
+                h = ctx->getBelLocation(bel).z >= 24;
+            } else {
+                NetInfo *cin0 = ci->getPort(id_CIN0);
+                if (cin0 != nullptr && cin0->driver.cell != nullptr && cin0->driver.cell->type == id_ALU24B &&
+                    cin0->driver.cell != ci)
+                    h = is_high(cin0->driver.cell);
+                else
+                    h = (op_count[ci->getPort(id_OPADDNSUB)]++ % 2) == 1;
+            }
+            high[ci->name] = h;
+            return h;
+        };
+        for (CellInfo *ci : alus) {
+            bool h = is_high(ci);
+            CellInfo *mult[2] = {nullptr, nullptr};
+            for (int k = 0; k < 2; k++) {
+                const char *port = k == 0 ? "MA" : "MB";
+                CellInfo *m = nullptr;
+                for (int i = 0; i < 18; i++) {
+                    NetInfo *net = ci->getPort(ctx->idf("%s%d", port, i));
+                    if (net == nullptr || net->driver.cell == nullptr || net->driver.cell->type != id_MULT9X9D ||
+                        net->driver.port != ctx->idf("P%d", i) || (m != nullptr && net->driver.cell != m))
+                        log_error("ALU24B '%s' input %s%d must be driven by P%d of a MULT9X9D (one for all of %s).\n",
+                                  ci->name.c_str(ctx), port, i, i, port);
+                    m = net->driver.cell;
+                }
+                NetInfo *sgn = ci->getPort(k == 0 ? id_SIGNEDIA : id_SIGNEDIB);
+                if (sgn == nullptr || sgn->driver.cell != m || sgn->driver.port != id_SIGNEDP)
+                    log_error("ALU24B '%s' input %s must be driven by SIGNEDP of MULT9X9D '%s'.\n", ci->name.c_str(ctx),
+                              k == 0 ? "SIGNEDIA" : "SIGNEDIB", m->name.c_str(ctx));
+                if (str_or_default(m->params, id_REG_OUTPUT_CLK, "NONE") != "NONE")
+                    log_error("MULT9X9D '%s' REG_OUTPUT_CLK must be NONE when driving an ALU24B.\n", m->name.c_str(ctx));
+                if (str_or_default(ci->params, id_REG_INPUTCFB_CLK, "NONE") != "NONE" &&
+                    str_or_default(m->params, id_REG_INPUTC_CLK, "NONE") != "NONE")
+                    log_error("MULT9X9D '%s' REG_INPUTC_CLK must be NONE: ALU24B '%s' registers CFB, which uses the same "
+                              "register.\n", m->name.c_str(ctx), ci->name.c_str(ctx));
+                if (m->cluster != ClusterId())
+                    log_error("MULT9X9D '%s' drives more than one ALU24B.\n", m->name.c_str(ctx));
+                if (ci->attrs.count(id_BEL) != m->attrs.count(id_BEL))
+                    log_error("ALU24B '%s' and MULT9X9D '%s': specify a fixed BEL for both or neither.\n",
+                              ci->name.c_str(ctx), m->name.c_str(ctx));
+                mult[k] = m;
+            }
+            ci->cluster = ci->name;
+            ci->constr_x = ci->constr_y = ci->constr_z = 0;
+            for (int k = 0; k < 2; k++) {
+                int dx = (h ? -3 : -2) + k;
+                mult[k]->cluster = ci->name;
+                mult[k]->constr_x = dx;
+                mult[k]->constr_y = 0;
+                mult[k]->constr_z = dx;
+                ci->constr_children.push_back(mult[k]);
+            }
+            log_info("DSP: Constraining MULT9X9Ds '%s', '%s' to %s ALU24B '%s'\n", mult[0]->name.c_str(ctx),
+                     mult[1]->name.c_str(ctx), h ? "high" : "low", ci->name.c_str(ctx));
+        }
+        for (CellInfo *ci : alus) {
+            NetInfo *cin0 = ci->getPort(id_CIN0);
+            if (cin0 == nullptr || cin0->driver.cell == nullptr || is_dsp_const(cin0))
+                continue;
+            CellInfo *drv = cin0->driver.cell;
+            for (int i = 0; i < 24; i++) {
+                NetInfo *net = ci->getPort(ctx->idf("CIN%d", i));
+                if (net == nullptr || net->driver.cell != drv || drv->type != id_ALU24B || net->driver.port != ctx->idf("R%d", i))
+                    log_error("ALU24B '%s' input CIN%d must be driven by R%d of another ALU24B (or a constant).\n",
+                              ci->name.c_str(ctx), i, i);
+            }
+            if (high.at(ci->name) != high.at(drv->name))
+                log_error("ALU24B '%s' cascades from ALU24B '%s', which is in the other kind of ALU24 site (low/high).\n",
+                          ci->name.c_str(ctx), drv->name.c_str(ctx));
+            if (ci->attrs.count(id_BEL) != drv->attrs.count(id_BEL))
+                log_error("ALU24B '%s' cascades from ALU24B '%s': specify a fixed BEL for both or neither.\n",
+                          ci->name.c_str(ctx), drv->name.c_str(ctx));
+            if (ci->attrs.count(id_BEL))
+                continue;
+            if (drv->cluster != drv->name)
+                log_error("ALU24B '%s' cascades from '%s' into the next DSP block, which requires fixed BELs for all the "
+                          "ALU24Bs and MULT9X9Ds in the chain.\n",
+                          ci->name.c_str(ctx), drv->name.c_str(ctx));
+            std::vector<CellInfo *> moved = ci->constr_children;
+            moved.push_back(ci);
+            for (CellInfo *c : moved) {
+                c->cluster = drv->name;
+                c->constr_x += 4;
+                c->constr_z += 4;
+                drv->constr_children.push_back(c);
+            }
+            ci->constr_children.clear();
+            log_info("DSP: Constraining ALU24B '%s' to cascade from ALU24B '%s'\n", ci->name.c_str(ctx),
+                     drv->name.c_str(ctx));
+        }
+    }
+
     void check_alu(CellInfo *alu, CellInfo *mult_a, CellInfo *mult_b)
     {
         // MULT18X18Ds must be detected on both inputs.
