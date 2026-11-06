@@ -214,7 +214,7 @@ std::vector<Loc> Arch::dsp_block_bels(int block_x, int block_y) const
     for (int dx : {0, 1, 4, 5})
         locs.emplace_back(block_x + dx, block_y, dx + 8);
     for (int dx : {0, 1, 4, 5})
-        for (int z : {16, 24})
+        for (int z : {16, 24, 32, 40})
             locs.emplace_back(block_x + dx, block_y, z + dx);
     for (int dx : {2, 6})
         locs.emplace_back(block_x + dx, block_y, 16 + dx);
