@@ -508,6 +508,11 @@ struct ECP5Bitgen
                     tie_cib_signal(ctx->getBelPinWire(ci->bel, port.first), true);
                     continue;
                 }
+                if ((ci->type == id_MULT18X18D && port.first.in(id_SIGNEDA, id_SIGNEDB)) ||
+                    (ci->type == id_ALU54B && port.first.str(ctx).substr(0, 2) == "OP")) {
+                    tie_cib_signal(ctx->getBelPinWire(ci->bel, port.first), true);
+                    continue;
+                }
                 if (port.first.str(ctx).substr(0, 3) == "CLK" || port.first.str(ctx).substr(0, 3) == "SRO" ||
                     port.first.str(ctx).substr(0, 3) == "SRI" || port.first.str(ctx).substr(0, 2) == "RO" ||
                     port.first.str(ctx).substr(0, 2) == "MA" || port.first.str(ctx).substr(0, 2) == "MB" ||
@@ -1319,10 +1324,32 @@ struct ECP5Bitgen
         tg.config.add_enum(dsp + ".CLK3_DIV", str_or_default(ci->params, id_CLK3_DIV, "ENABLED"));
         tg.config.add_enum(dsp + ".HIGHSPEED_CLK", str_or_default(ci->params, id_HIGHSPEED_CLK, "NONE"));
         tg.config.add_enum(dsp + ".GSR", str_or_default(ci->params, id_GSR, "ENABLED"));
-        tg.config.add_enum(dsp + ".SOURCEB_MODE", str_or_default(ci->params, id_SOURCEB_MODE, "B_SHIFT"));
+        std::string sourceb_mode = str_or_default(ci->params, id_SOURCEB_MODE, "B_SHIFT");
+        tg.config.add_enum(dsp + ".SOURCEB_MODE", sourceb_mode);
         tg.config.add_enum(dsp + ".RESETMODE", str_or_default(ci->params, id_RESETMODE, "SYNC"));
+        bool sourceb_shift = sourceb_mode == "B_SHIFT" || sourceb_mode == "C_SHIFT";
+        tg.config.add_enum(dsp + ".SOURCEAMUX", ci->getPort(id_SOURCEA) != nullptr
+                                                        ? "SOURCEA"
+                                                        : str_or_default(ci->params, ctx->id("SOURCEAMUX"), "0"));
+        tg.config.add_enum(dsp + ".SOURCEBMUX", ci->getPort(id_SOURCEB) != nullptr
+                                                        ? (sourceb_shift ? "SOURCEB" : "0")
+                                                        : str_or_default(ci->params, ctx->id("SOURCEBMUX"), "0"));
+        for (auto port : {"SIGNEDA", "SIGNEDB"})
+            tg.config.add_enum(dsp + "." + port + "MUX", ci->getPort(ctx->id(port)) != nullptr
+                                                             ? port
+                                                             : str_or_default(ci->params, ctx->id(std::string(port) + "MUX"), "INV"));
 
         tg.config.add_enum(dsp + ".MODE", "MULT18X18D");
+        {
+            bool hi = loc.z == 1 || loc.z == 5;
+            int alu_z = loc.z < 4 ? 3 : 7;
+            BelId alu_bel = ctx->getBelByLocation(Loc(loc.x + (hi ? 2 : 3), loc.y, alu_z));
+            CellInfo *alu = alu_bel != BelId() ? ctx->getBoundBelCell(alu_bel) : nullptr;
+            bool cfb_used = false;
+            for (int i = hi ? 27 : 0; alu != nullptr && i < (hi ? 54 : 27); i++)
+                cfb_used |= alu->getPort(ctx->id("CFB" + std::to_string(i))) != nullptr;
+            tg.config.add_enum("ALU54_" + std::to_string(alu_z) + (hi ? ".CFBHI" : ".CFBLO"), cfb_used ? "ON" : "OFF");
+        }
         if (str_or_default(ci->params, id_REG_OUTPUT_CLK, "NONE") == "NONE" && ci->cluster == ClusterId())
             tg.config.add_enum(dsp + ".CIBOUT_BYP", "ON");
 
@@ -1395,6 +1422,16 @@ struct ECP5Bitgen
         tg.config.add_enum(dsp + ".LEGACY", str_or_default(ci->params, id_LEGACY, "DISABLED"));
 
         tg.config.add_enum(dsp + ".MODE", "ALU54B");
+        NetInfo *signedcin = ci->getPort(id_SIGNEDCIN);
+        bool signedcin_cas = signedcin != nullptr && signedcin->driver.cell != nullptr &&
+                             signedcin->driver.cell->type == id_ALU54B && signedcin->driver.port == id_SIGNEDR;
+        tg.config.add_enum(dsp + ".SIGNEDCIN_CAS", signedcin_cas ? "ON" : "OFF");
+        for (int i = 0; i < 11; i++) {
+            std::string op = "OP" + std::to_string(i);
+            tg.config.add_enum(dsp + "." + op + "MUX", ci->getPort(ctx->id(op)) != nullptr
+                                                           ? op
+                                                           : str_or_default(ci->params, ctx->id(op + "MUX"), "INV"));
+        }
 
         if (loc.z < 4)
             tg.config.add_enum("DSP_LEFT.CIBOUT", "ON");
