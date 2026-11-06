@@ -194,7 +194,12 @@ bool Arch::isBelLocationValid(BelId bel, bool explain_invalid) const
             if (cell->type == id_PRADD18A && ((getBelLocation(bel).z & 3) == 0) !=
                                                      (str_or_default(cell->params, id_FB_MUX, "SHIFT") == "DISABLED"))
                 return false;
-            return is_dsp_location_valid(cell);
+            return is_dsp_half_mode_valid(cell) && is_dsp_location_valid(cell);
+        } else if (cell->type.in(id_MULT9X9D, id_ALU24B, id_PRADD9A)) {
+            if (cell->type == id_PRADD9A && ((getBelLocation(bel).z & 3) == 0) !=
+                                                    (str_or_default(cell->params, id_FB_MUX, "SHIFT") == "DISABLED"))
+                return false;
+            return is_dsp_half_mode_valid(cell) && is_dsp9_pair_valid(cell) && is_dsp_location_valid(cell);
         } else {
             return true;
         }
@@ -208,7 +213,70 @@ std::vector<Loc> Arch::dsp_block_bels(int block_x, int block_y) const
         locs.emplace_back(block_x + dx, block_y, dx);
     for (int dx : {0, 1, 4, 5})
         locs.emplace_back(block_x + dx, block_y, dx + 8);
+    for (int dx : {0, 1, 4, 5})
+        for (int z : {16, 24})
+            locs.emplace_back(block_x + dx, block_y, z + dx);
     return locs;
+}
+
+bool Arch::is_dsp_half_mode_valid(CellInfo *cell) const
+{
+    Loc loc = cell->getLocation();
+    int block_x = loc.x - (loc.z & 7);
+    bool nine = cell->type.in(id_MULT9X9D, id_ALU24B, id_PRADD9A);
+    for (Loc dsp_loc : dsp_block_bels(block_x, loc.y)) {
+        if ((dsp_loc.z & 4) != (loc.z & 4))
+            continue;
+        CellInfo *other = getBoundBelCell(getBelByLocation(dsp_loc));
+        if (other != nullptr && other->type.in(id_MULT9X9D, id_ALU24B, id_PRADD9A) != nine)
+            return false;
+    }
+    return true;
+}
+
+bool Arch::is_dsp9_pair_valid(CellInfo *cell) const
+{
+    Loc loc = cell->getLocation();
+    Loc ploc = loc;
+    if (cell->type == id_ALU24B)
+        ploc = loc.z >= 24 ? Loc(loc.x - 1, loc.y, loc.z - 9) : Loc(loc.x + 1, loc.y, loc.z + 9);
+    else
+        ploc.z ^= 8;
+    BelId pbel = getBelByLocation(ploc);
+    CellInfo *other = pbel != BelId() ? getBoundBelCell(pbel) : nullptr;
+    if (other == nullptr || other->type != cell->type)
+        return true;
+    auto net = [&](const CellInfo *c, IdString port) { return c->getPort(port); };
+    auto same_net = [&](IdString port) {
+        if (net(cell, port) != net(other, port))
+            return false;
+        IdString mux = getCtx()->id(port.str(getCtx()) + "MUX");
+        return net(cell, port) != nullptr ||
+               str_or_default(cell->params, mux, "") == str_or_default(other->params, mux, "");
+    };
+    auto reg_net = [&](const CellInfo *c, const std::string &reg, const char *sig, const char *def) -> const NetInfo * {
+        std::string sel = str_or_default(c->params, getCtx()->id("REG_" + reg + "_" + sig), def);
+        return sel == "NONE" ? nullptr : c->getPort(getCtx()->id(sel));
+    };
+    auto same_reg = [&](const std::string &reg) {
+        bool ca = str_or_default(cell->params, getCtx()->id("REG_" + reg + "_CLK"), "NONE") != "NONE";
+        bool cb = str_or_default(other->params, getCtx()->id("REG_" + reg + "_CLK"), "NONE") != "NONE";
+        if (ca != cb)
+            return false;
+        return !ca || (reg_net(cell, reg, "CLK", "NONE") == reg_net(other, reg, "CLK", "NONE") &&
+                       reg_net(cell, reg, "CE", "CE0") == reg_net(other, reg, "CE", "CE0") &&
+                       reg_net(cell, reg, "RST", "RST0") == reg_net(other, reg, "RST", "RST0"));
+    };
+    auto same_param = [&](IdString param, const char *def) {
+        return str_or_default(cell->params, param, def) == str_or_default(other->params, param, def);
+    };
+    if (cell->type == id_MULT9X9D)
+        return same_net(id_SIGNEDA) && same_net(id_SIGNEDB) && same_net(id_SOURCEA) && same_net(id_SOURCEB) &&
+               same_param(id_SOURCEB_MODE, "B_SHIFT") && same_param(id_RESETMODE, "SYNC") && same_reg("INPUTA") &&
+               same_reg("INPUTB") && same_reg("PIPELINE");
+    if (cell->type == id_ALU24B)
+        return same_net(id_OPADDNSUB) && same_reg("OUTPUT") && same_reg("OPCODE_0") && same_reg("OPCODE_1");
+    return same_net(id_SOURCEA) && same_net(id_OPPRE);
 }
 
 // Check if this DSP cell placement would result in more than four distinct
@@ -275,7 +343,7 @@ void Arch::remap_dsp_blocks()
 
     for (auto &cell : cells) {
         CellInfo *ci = cell.second.get();
-        if (!ci->type.in(id_MULT18X18D, id_ALU54B, id_PRADD18A))
+        if (!ci->type.in(id_MULT18X18D, id_ALU54B, id_PRADD18A, id_MULT9X9D, id_ALU24B, id_PRADD9A))
             continue;
 
         // Locate DSP0 tile for block containing this cell.
@@ -326,7 +394,7 @@ void Arch::remap_dsp_cell(CellInfo *ci, const std::array<IdString, 4> &ports, st
     std::array<IdString, 4> remap_ports = {};
 
     // Parameters that might need updating when ports are remapped.
-    const std::array<IdString, 51> remap_params = {
+    const std::array<IdString, 57> remap_params = {
             id_REG_INPUTA_CLK,      id_REG_INPUTA_CE,       id_REG_INPUTA_RST,     id_REG_INPUTB_CLK,
             id_REG_INPUTB_CE,       id_REG_INPUTB_RST,      id_REG_INPUTC_CLK,     id_REG_INPUTC_CE,
             id_REG_INPUTC_RST,      id_REG_PIPELINE_CLK,    id_REG_PIPELINE_CE,    id_REG_PIPELINE_RST,
@@ -340,6 +408,8 @@ void Arch::remap_dsp_cell(CellInfo *ci, const std::array<IdString, 4> &ports, st
             id_REG_OUTPUT1_RST,     id_REG_FLAG_CLK,        id_REG_FLAG_CE,        id_REG_FLAG_RST,
             id_REG_INPUTCFB_CLK,    id_REG_INPUTCFB_CE,     id_REG_INPUTCFB_RST,   id_HIGHSPEED_CLK,
             id_REG_OPPRE_CLK,       id_REG_OPPRE_CE,        id_REG_OPPRE_RST,
+            getCtx()->id("REG_OPCODE_0_CLK"), getCtx()->id("REG_OPCODE_0_CE"), getCtx()->id("REG_OPCODE_0_RST"),
+            getCtx()->id("REG_OPCODE_1_CLK"), getCtx()->id("REG_OPCODE_1_CE"), getCtx()->id("REG_OPCODE_1_RST"),
     };
 
     // First, go through each port and determine which new port to assign
@@ -448,7 +518,7 @@ void Arch::setup_wire_locations()
         CellInfo *ci = cell.second.get();
         if (ci->bel == BelId())
             continue;
-        if (ci->type.in(id_ALU54B, id_MULT18X18D, id_PRADD18A, id_DCUA, id_DDRDLL, id_DQSBUFM, id_EHXPLLL)) {
+        if (ci->type.in(id_ALU54B, id_MULT18X18D, id_PRADD18A, id_MULT9X9D, id_ALU24B, id_PRADD9A, id_DCUA, id_DDRDLL, id_DQSBUFM, id_EHXPLLL)) {
             for (auto &port : ci->ports) {
                 if (port.second.net == nullptr)
                     continue;
