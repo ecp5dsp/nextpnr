@@ -927,6 +927,12 @@ class Ecp5Packer
         return false;
     }
 
+    static bool sourceb_shift(const CellInfo *ci)
+    {
+        std::string mode = str_or_default(ci->params, id_SOURCEB_MODE, "B_SHIFT");
+        return mode == "B_SHIFT" || mode == "C_SHIFT";
+    }
+
     // Merge a net into a constant net
     void set_net_constant(const Context *ctx, NetInfo *orig, NetInfo *constnet, bool constval)
     {
@@ -991,6 +997,13 @@ class Ecp5Packer
                     if (port.substr(0, 3) == "SRI" || port.substr(0, 2) == "MA" || port.substr(0, 2) == "MB" ||
                         port.substr(0, 3) == "CFB" || port.substr(0, 3) == "CIN" ||
                         (alu && port.substr(0, 6) == "SIGNED")) {
+                        uc->ports[user.port].net = nullptr;
+                    } else if ((!alu && (port == "SIGNEDA" || port == "SIGNEDB")) ||
+                               (alu && port.substr(0, 2) == "OP")) {
+                        uc->params[ctx->id(port + "MUX")] = constval ? port : "INV";
+                        uc->ports[user.port].net = nullptr;
+                    } else if (!alu && (port == "SOURCEA" || (port == "SOURCEB" && sourceb_shift(uc)))) {
+                        uc->params[ctx->id(port + "MUX")] = std::string(constval ? "1" : "0");
                         uc->ports[user.port].net = nullptr;
                     } else if (user.port.str(ctx).substr(0, 3) == "CLK" || user.port.str(ctx).substr(0, 2) == "CE" ||
                         user.port.str(ctx).substr(0, 3) == "RST" || user.port.str(ctx).substr(0, 3) == "SRO" ||
@@ -1258,6 +1271,15 @@ class Ecp5Packer
                         autocreate_empty_port(ci, ctx->id(port + std::to_string(i)));
                 for (int i = 0; i < 11; i++)
                     autocreate_empty_port(ci, ctx->id("OP" + std::to_string(i)));
+                if (str_or_default(ci->params, id_REG_INPUTCFB_CLK, "NONE") == "NONE") {
+                    for (int i = 0; i < 54; i++) {
+                        NetInfo *net = ci->getPort(ctx->id("CFB" + std::to_string(i)));
+                        if (net != nullptr && net->driver.cell != nullptr &&
+                            !net->driver.cell->type.in(id_GND, id_VCC, ctx->id("VLO"), ctx->id("VHI")))
+                            log_error("ALU54B '%s' input CFB%d is driven, which needs REG_INPUTCFB_CLK set.\n",
+                                      ci->name.c_str(ctx), i);
+                    }
+                }
 
                 // Find the MULT18X18Ds feeding this ALU54B's MA and MB inputs.
                 CellInfo *mult_a = nullptr;
@@ -1299,7 +1321,7 @@ class Ecp5Packer
         NetInfo *source_gnd = nullptr;
         for (CellInfo *ci : mults) {
             for (IdString port : {id_SOURCEA, id_SOURCEB}) {
-                if (ci->ports.at(port).net != nullptr)
+                if (ci->ports.at(port).net != nullptr || port == id_SOURCEA || sourceb_shift(ci))
                     continue;
                 if (source_gnd == nullptr) {
                     CellInfo *gnd = ctx->createCell(ctx->id("$PACKER_DSP_SOURCE_GND"), id_GND);
@@ -1311,15 +1333,17 @@ class Ecp5Packer
             }
         }
 
-        auto is_low = [&](NetInfo *net) {
+        auto is_low = [&](CellInfo *ci, IdString port) {
+            NetInfo *net = ci->ports.at(port).net;
+            if (net == nullptr)
+                return str_or_default(ci->params, ctx->id(port.str(ctx) + "MUX"), "0") == "0";
             return net->driver.cell != nullptr && net->driver.cell->type.in(id_GND, ctx->id("VLO"));
         };
         for (CellInfo *ci : mults) {
-            std::string mode = str_or_default(ci->params, id_SOURCEB_MODE, "B_SHIFT");
             for (auto chain : {std::make_pair(id_SOURCEA, id_SRIA0), std::make_pair(id_SOURCEB, ctx->id("SRIB0"))}) {
-                if (chain.first == id_SOURCEB && mode != "B_SHIFT" && mode != "C_SHIFT")
+                if (chain.first == id_SOURCEB && !sourceb_shift(ci))
                     continue;
-                if (ci->ports.at(chain.second).net != nullptr || is_low(ci->ports.at(chain.first).net))
+                if (ci->ports.at(chain.second).net != nullptr || is_low(ci, chain.first))
                     continue;
                 log_warning("MULT18X18D '%s' %s can select its shift input %s, which is unconnected: it reads "
                             "the neighbouring MULT18X18D's shift output, or 0 at the start of a chain.\n",
