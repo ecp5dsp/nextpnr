@@ -657,6 +657,7 @@ bool Arch::place()
         cfg.cellGroups.emplace_back();
         cfg.cellGroups.back().insert(id_MULT18X18D);
         cfg.cellGroups.back().insert(id_ALU54B);
+        cfg.cellGroups.back().insert(id_PRADD18A);
 
         cfg.cellGroups.emplace_back();
         cfg.cellGroups.back().insert(id_TRELLIS_COMB);
@@ -1177,6 +1178,216 @@ std::vector<TimingClockingInfo> Arch::get_mult_clocking(const CellInfo *cell, Id
     return infos;
 }
 
+
+namespace {
+struct PraddPort
+{
+    enum Kind
+    {
+        IGNORE,
+        CLOCK,
+        CTRL,
+        INPUT,
+        OUTPUT,
+    } kind = IGNORE;
+    IdString db_pin;
+    int index = -1;
+    int bit = -1;
+};
+
+enum PraddIn
+{
+    PRADD_PA,
+    PRADD_PB,
+    PRADD_C,
+    PRADD_SRIA,
+    PRADD_SRIB,
+    PRADD_SOURCEA,
+    PRADD_OPPRE,
+    PRADD_IN_COUNT
+};
+enum PraddOut
+{
+    PRADD_PO,
+    PRADD_SROA,
+    PRADD_SROB,
+    PRADD_OUT_COUNT
+};
+
+PraddPort pradd_port(const Arch *arch, IdString port)
+{
+    static const char *ins[] = {"PA", "PB", "C", "SRIA", "SRIB", "SOURCEA", "OPPRE"};
+    static const char *outs[] = {"PO", "SROA", "SROB"};
+    PraddPort p;
+    const std::string &name = port.str(arch);
+    size_t i = name.size();
+    while (i > 0 && std::isdigit(name.at(i - 1)))
+        i--;
+    std::string bus = name.substr(0, i);
+    if (i < name.size())
+        p.bit = std::stoi(name.substr(i));
+    if (bus == "CLK") {
+        p.kind = PraddPort::CLOCK;
+        return p;
+    }
+    if (bus == "CE" || bus == "RST") {
+        p.kind = PraddPort::CTRL;
+        p.db_pin = bus == "CE" ? id_CE0 : id_RST0;
+        return p;
+    }
+    for (int k = 0; k < PRADD_IN_COUNT; k++)
+        if (bus == ins[k] && (p.bit != -1) == (k != PRADD_SOURCEA && k != PRADD_OPPRE)) {
+            p.kind = PraddPort::INPUT;
+            p.index = k;
+            p.db_pin = arch->id(ins[k]);
+        }
+    for (int k = 0; k < PRADD_OUT_COUNT; k++)
+        if (bus == outs[k] && p.bit != -1) {
+            p.kind = PraddPort::OUTPUT;
+            p.index = k;
+            p.db_pin = arch->id(outs[k]);
+        }
+    return p;
+}
+
+struct PraddPaths
+{
+    bool comb[PRADD_IN_COUNT][PRADD_OUT_COUNT] = {};
+    bool setup[PRADD_IN_COUNT][ArchCellInfo::PRADD_REG_COUNT] = {};
+    bool clk2out[ArchCellInfo::PRADD_REG_COUNT][PRADD_OUT_COUNT] = {};
+};
+
+PraddPaths pradd_paths(const CellInfo *cell)
+{
+    const auto &info = cell->praddInfo;
+    PraddPaths r;
+    enum Node
+    {
+        C_GEN = PRADD_IN_COUNT,
+        A_SEL,
+        A_GEN,
+        B_SEL,
+        B_GEN,
+        OP,
+        A_ADD,
+        N_PO,
+        N_SROA,
+        N_SROB
+    };
+    auto sources = [&](int node) -> std::vector<int> {
+        switch (node) {
+        case C_GEN:
+            return {PRADD_C};
+        case A_SEL:
+            switch (info.sourcea_mode) {
+            case 0:
+                return {PRADD_PA, PRADD_SRIA, PRADD_SOURCEA};
+            case 1:
+                return {PRADD_PA, C_GEN, PRADD_SRIA, PRADD_SOURCEA};
+            default:
+                return {PRADD_PA, C_GEN, PRADD_SOURCEA};
+            }
+        case A_GEN:
+            return {A_SEL};
+        case B_SEL:
+            switch (info.sourceb_mode) {
+            case 0:
+                return {PRADD_PB, PRADD_SRIB};
+            case 1:
+                return {PRADD_PB};
+            default:
+                return {PRADD_PB, A_GEN};
+            }
+        case B_GEN:
+            return {B_SEL};
+        case OP:
+            return {PRADD_OPPRE};
+        case A_ADD:
+            if (info.direct)
+                return {PRADD_PA, A_GEN};
+            return {A_GEN};
+        case N_PO:
+            return {A_ADD, B_GEN, OP};
+        case N_SROA:
+            return {A_GEN};
+        case N_SROB:
+            if (info.fb_mux == 2)
+                return {A_GEN, B_GEN};
+            return {B_GEN};
+        default:
+            return {};
+        }
+    };
+    auto stage = [&](int node) -> int {
+        switch (node) {
+        case C_GEN:
+            return ArchCellInfo::PRADD_INPUTC;
+        case A_GEN:
+            return ArchCellInfo::PRADD_INPUTA;
+        case B_GEN:
+            return ArchCellInfo::PRADD_INPUTB;
+        case OP:
+            return ArchCellInfo::PRADD_OPPRE;
+        default:
+            return -1;
+        }
+    };
+    std::function<void(int, int, int)> visit = [&](int node, int out, int reg) {
+        if (node < PRADD_IN_COUNT) {
+            if (reg == -1)
+                r.comb[node][out] = true;
+            else
+                r.setup[node][reg] = true;
+            return;
+        }
+        int s = stage(node);
+        if (s != -1 && info.clk[s] != IdString()) {
+            if (reg == -1)
+                r.clk2out[s][out] = true;
+            reg = s;
+        }
+        for (int src : sources(node))
+            visit(src, out, reg);
+    };
+    visit(N_PO, PRADD_PO, -1);
+    visit(N_SROA, PRADD_SROA, -1);
+    visit(N_SROB, PRADD_SROB, -1);
+    return r;
+}
+
+const IdString pradd_stage_timing_id[ArchCellInfo::PRADD_REG_COUNT] = {
+        id_PRADD18A_REGS_INPUTA, id_PRADD18A_REGS_INPUTB, id_PRADD18A_REGS_INPUTC, id_PRADD18A_REGS_OPPRE};
+}
+
+std::vector<TimingClockingInfo> Arch::get_pradd_clocking(const CellInfo *cell, IdString port) const
+{
+    std::vector<TimingClockingInfo> infos;
+    const auto &clk = cell->praddInfo.clk;
+    PraddPort p = pradd_port(this, port);
+    if (p.kind == PraddPort::CTRL) {
+        for (int s = 0; s < ArchCellInfo::PRADD_REG_COUNT; s++)
+            if (clk[s] != IdString())
+                add_dsp_clocking(infos, clk[s], pradd_stage_timing_id[s], p.db_pin, false);
+    } else if (p.kind == PraddPort::INPUT) {
+        PraddPaths paths = pradd_paths(cell);
+        for (int s = 0; s < ArchCellInfo::PRADD_REG_COUNT; s++) {
+            if (!paths.setup[p.index][s])
+                continue;
+            if (add_dsp_clocking(infos, clk[s], pradd_stage_timing_id[s], p.db_pin, false))
+                continue;
+            for (int t = 0; t < ArchCellInfo::PRADD_REG_COUNT; t++)
+                if (add_dsp_clocking(infos, clk[s], pradd_stage_timing_id[t], p.db_pin, false))
+                    break;
+        }
+    } else if (p.kind == PraddPort::OUTPUT) {
+        PraddPaths paths = pradd_paths(cell);
+        for (int s = 0; s < ArchCellInfo::PRADD_REG_COUNT; s++)
+            if (paths.clk2out[s][p.index])
+                add_dsp_clocking(infos, clk[s], pradd_stage_timing_id[s], p.db_pin, true);
+    }
+    return infos;
+}
+
 std::vector<TimingClockingInfo> Arch::get_alu_clocking(const CellInfo *cell, IdString port) const
 {
     std::vector<TimingClockingInfo> infos;
@@ -1302,6 +1513,23 @@ bool Arch::getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort
         if (from.operand_bit && to.bit < from.bit)
             return false;
         return get_delay_from_tmg_db(id_MULT18X18D_REGS_NONE, from.db_pin, id_P, delay);
+    } else if (cell->type == id_PRADD18A) {
+        PraddPort from = pradd_port(this, fromPort), to = pradd_port(this, toPort);
+        if (from.kind != PraddPort::INPUT || to.kind != PraddPort::OUTPUT)
+            return false;
+        if (cell->praddInfo.fb_mux == 0 && from.index == PRADD_SRIB && to.index == PRADD_SROB) {
+            if (from.bit != to.bit)
+                return false;
+            delay = DelayQuad(0);
+            return true;
+        }
+        if (!pradd_paths(cell).comb[from.index][to.index])
+            return false;
+        if (from.bit != -1 && to.bit < from.bit)
+            return false;
+        if (get_delay_from_tmg_db(id_PRADD18A_REGS_NONE, from.db_pin, to.db_pin, delay))
+            return true;
+        return to.index == PRADD_SROB && get_delay_from_tmg_db(id_PRADD18A_REGS_NONE, from.db_pin, id_SROA, delay);
     } else if (cell->type == id_ALU54B) {
         AluPort from = alu_port(this, fromPort), to = alu_port(this, toPort);
         if (from.kind != AluPort::INPUT || to.kind != AluPort::OUTPUT || alu_input_registered(cell, from) ||
@@ -1480,6 +1708,18 @@ TimingPortClass Arch::getPortTimingClass(const CellInfo *cell, IdString port, in
         return (cell->ports.at(port).type == PORT_OUT) ? TMG_COMB_OUTPUT : TMG_COMB_INPUT;
     } else if (cell->type.in(id_GND, id_VCC)) {
         return TMG_IGNORE;
+    } else if (cell->type == id_PRADD18A) {
+        PraddPort p = pradd_port(this, port);
+        if (p.kind == PraddPort::CLOCK)
+            return TMG_CLOCK_INPUT;
+        if (p.kind == PraddPort::IGNORE)
+            return TMG_IGNORE;
+        clockInfoCount = int(get_pradd_clocking(cell, port).size());
+        if (p.kind == PraddPort::OUTPUT)
+            return clockInfoCount > 0 ? TMG_REGISTER_OUTPUT : TMG_COMB_OUTPUT;
+        if (clockInfoCount > 0)
+            return TMG_REGISTER_INPUT;
+        return p.kind == PraddPort::INPUT ? TMG_COMB_INPUT : TMG_IGNORE;
     } else {
         log_error("cell type '%s' is unsupported (instantiated as '%s')\n", cell->type.c_str(this),
                   cell->name.c_str(this));
@@ -1592,6 +1832,8 @@ TimingClockingInfo Arch::getPortClockingInfo(const CellInfo *cell, IdString port
         }
     } else if (cell->type == id_MULT18X18D) {
         info = get_mult_clocking(cell, port).at(index);
+    } else if (cell->type == id_PRADD18A) {
+        info = get_pradd_clocking(cell, port).at(index);
     } else if (cell->type == id_ALU54B) {
         info = get_alu_clocking(cell, port).at(index);
     }

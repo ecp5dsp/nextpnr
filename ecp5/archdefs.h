@@ -222,6 +222,21 @@ struct ArchCellInfo : BaseClusterInfo
         bool uses_b, uses_c, uses_srib;
     } multInfo;
 
+    enum PraddReg : uint8_t
+    {
+        PRADD_INPUTA,
+        PRADD_INPUTB,
+        PRADD_INPUTC,
+        PRADD_OPPRE,
+        PRADD_REG_COUNT
+    };
+    struct
+    {
+        IdString clk[PRADD_REG_COUNT];
+        uint8_t sourcea_mode, sourceb_mode, fb_mux;
+        bool direct;
+    } praddInfo;
+
     enum AluReg : uint8_t
     {
         ALU_INPUTC0,

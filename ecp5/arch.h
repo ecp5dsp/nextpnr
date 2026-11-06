@@ -1033,6 +1033,7 @@ struct Arch : BaseArch<ArchRanges>
                                       DelayPair &hold) const;
     std::vector<TimingClockingInfo> get_alu_clocking(const CellInfo *cell, IdString port) const;
     std::vector<TimingClockingInfo> get_mult_clocking(const CellInfo *cell, IdString port) const;
+    std::vector<TimingClockingInfo> get_pradd_clocking(const CellInfo *cell, IdString port) const;
     bool add_dsp_clocking(std::vector<TimingClockingInfo> &infos, IdString clock, IdString timing_id,
                           IdString db_pin, bool is_output) const;
 
@@ -1118,6 +1119,7 @@ struct Arch : BaseArch<ArchRanges>
 
     // -------------------------------------------------
     bool is_dsp_location_valid(CellInfo *cell) const;
+    std::vector<Loc> dsp_block_bels(int block_x, int block_y) const;
     void remap_dsp_blocks();
     void remap_dsp_cell(CellInfo *ci, const std::array<IdString, 4> &ports, std::array<NetInfo *, 4> &assigned_nets);
 };

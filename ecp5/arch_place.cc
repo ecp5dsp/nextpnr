@@ -190,7 +190,10 @@ bool Arch::isBelLocationValid(BelId bel, bool explain_invalid) const
         } else if (cell->type.in(id_DCUA, id_EXTREFB, id_PCSCLKDIV)) {
             return args.type != ArchArgs::LFE5U_25F && args.type != ArchArgs::LFE5U_45F &&
                    args.type != ArchArgs::LFE5U_85F;
-        } else if (cell->type.in(id_MULT18X18D, id_ALU54B)) {
+        } else if (cell->type.in(id_MULT18X18D, id_ALU54B, id_PRADD18A)) {
+            if (cell->type == id_PRADD18A && ((getBelLocation(bel).z & 3) == 0) !=
+                                                     (str_or_default(cell->params, id_FB_MUX, "SHIFT") == "DISABLED"))
+                return false;
             return is_dsp_location_valid(cell);
         } else {
             return true;
@@ -198,12 +201,22 @@ bool Arch::isBelLocationValid(BelId bel, bool explain_invalid) const
     }
 }
 
+std::vector<Loc> Arch::dsp_block_bels(int block_x, int block_y) const
+{
+    std::vector<Loc> locs;
+    for (int dx : {0, 1, 3, 4, 5, 7})
+        locs.emplace_back(block_x + dx, block_y, dx);
+    for (int dx : {0, 1, 4, 5})
+        locs.emplace_back(block_x + dx, block_y, dx + 8);
+    return locs;
+}
+
 // Check if this DSP cell placement would result in more than four distinct
 // CLK/CE/RST signals per block of two DSP slices.
 bool Arch::is_dsp_location_valid(CellInfo *cell) const
 {
     // Find the location of the DSP0 tile.
-    int block_x = cell->getLocation().x - cell->getLocation().z;
+    int block_x = cell->getLocation().x - (cell->getLocation().z & 7);
     int block_y = cell->getLocation().y;
 
     const std::array<std::array<IdString, 4>, 3> block_ports = {{{id_CLK0, id_CLK1, id_CLK2, id_CLK3},
@@ -214,9 +227,8 @@ bool Arch::is_dsp_location_valid(CellInfo *cell) const
     bool cells_locked = true;
 
     // Count the number of distinct CLK, CE, and RST signals used by
-    // all the MULT18X18D and ALU54B bels in the DSP block.
-    for (int dx : {0, 1, 3, 4, 5, 7}) {
-        BelId dsp_bel = getBelByLocation(Loc(block_x + dx, block_y, dx));
+    for (Loc dsp_loc : dsp_block_bels(block_x, block_y)) {
+        BelId dsp_bel = getBelByLocation(dsp_loc);
         CellInfo *dsp_cell = getBoundBelCell(dsp_bel);
         if (dsp_cell == nullptr)
             continue;
@@ -263,12 +275,12 @@ void Arch::remap_dsp_blocks()
 
     for (auto &cell : cells) {
         CellInfo *ci = cell.second.get();
-        if (!ci->type.in(id_MULT18X18D, id_ALU54B))
+        if (!ci->type.in(id_MULT18X18D, id_ALU54B, id_PRADD18A))
             continue;
 
         // Locate DSP0 tile for block containing this cell.
         Loc loc = ci->getLocation();
-        Location block_loc(loc.x - loc.z, loc.y);
+        Location block_loc(loc.x - (loc.z & 7), loc.y);
         if (processed_blocks.count(block_loc) == 1)
             continue;
         processed_blocks.insert(block_loc);
@@ -277,9 +289,7 @@ void Arch::remap_dsp_blocks()
             // Store assigned nets for each port.
             std::array<NetInfo *, 4> assigned_nets = {};
 
-            // Process each possible MULT18X18D or ALU54B in this block.
-            for (int dx : {0, 1, 3, 4, 5, 7}) {
-                Loc dsp_loc = Loc(block_loc.x + dx, block_loc.y, dx);
+            for (Loc dsp_loc : dsp_block_bels(block_loc.x, block_loc.y)) {
                 BelId dsp_bel = getBelByLocation(dsp_loc);
                 CellInfo *dsp_cell = getBoundBelCell(dsp_bel);
                 if (dsp_cell == nullptr)
@@ -316,7 +326,7 @@ void Arch::remap_dsp_cell(CellInfo *ci, const std::array<IdString, 4> &ports, st
     std::array<IdString, 4> remap_ports = {};
 
     // Parameters that might need updating when ports are remapped.
-    const std::array<IdString, 48> remap_params = {
+    const std::array<IdString, 51> remap_params = {
             id_REG_INPUTA_CLK,      id_REG_INPUTA_CE,       id_REG_INPUTA_RST,     id_REG_INPUTB_CLK,
             id_REG_INPUTB_CE,       id_REG_INPUTB_RST,      id_REG_INPUTC_CLK,     id_REG_INPUTC_CE,
             id_REG_INPUTC_RST,      id_REG_PIPELINE_CLK,    id_REG_PIPELINE_CE,    id_REG_PIPELINE_RST,
@@ -329,6 +339,7 @@ void Arch::remap_dsp_cell(CellInfo *ci, const std::array<IdString, 4> &ports, st
             id_REG_OUTPUT0_CE,      id_REG_OUTPUT0_RST,     id_REG_OUTPUT1_CLK,    id_REG_OUTPUT1_CE,
             id_REG_OUTPUT1_RST,     id_REG_FLAG_CLK,        id_REG_FLAG_CE,        id_REG_FLAG_RST,
             id_REG_INPUTCFB_CLK,    id_REG_INPUTCFB_CE,     id_REG_INPUTCFB_RST,   id_HIGHSPEED_CLK,
+            id_REG_OPPRE_CLK,       id_REG_OPPRE_CE,        id_REG_OPPRE_RST,
     };
 
     // First, go through each port and determine which new port to assign
@@ -437,7 +448,7 @@ void Arch::setup_wire_locations()
         CellInfo *ci = cell.second.get();
         if (ci->bel == BelId())
             continue;
-        if (ci->type.in(id_ALU54B, id_MULT18X18D, id_DCUA, id_DDRDLL, id_DQSBUFM, id_EHXPLLL)) {
+        if (ci->type.in(id_ALU54B, id_MULT18X18D, id_PRADD18A, id_DCUA, id_DDRDLL, id_DQSBUFM, id_EHXPLLL)) {
             for (auto &port : ci->ports) {
                 if (port.second.net == nullptr)
                     continue;

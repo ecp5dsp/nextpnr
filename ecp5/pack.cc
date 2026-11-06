@@ -927,10 +927,24 @@ class Ecp5Packer
         return false;
     }
 
+    bool is_dsp_const(const NetInfo *net) const
+    {
+        return net != nullptr && net->driver.cell != nullptr &&
+               net->driver.cell->type.in(id_GND, id_VCC, ctx->id("VLO"), ctx->id("VHI"));
+    }
+
+    bool dsp_const_value(const NetInfo *net) const { return net->driver.cell->type.in(id_VCC, ctx->id("VHI")); }
+
     static bool sourceb_shift(const CellInfo *ci)
     {
         std::string mode = str_or_default(ci->params, id_SOURCEB_MODE, "B_SHIFT");
         return mode == "B_SHIFT" || mode == "C_SHIFT";
+    }
+
+    static bool pradd_sourcea_shift(const CellInfo *ci)
+    {
+        std::string mode = str_or_default(ci->params, id_SOURCEA_MODE, "A_SHIFT");
+        return mode == "A_SHIFT" || mode == "C_SHIFT";
     }
 
     // Merge a net into a constant net
@@ -991,7 +1005,7 @@ class Ecp5Packer
                         uc->params[ctx->id(user.port.str(ctx) + "MUX")] = std::string(constval ? "1" : "0");
                     }
                     uc->ports[user.port].net = nullptr;
-                } else if (uc->type.in(id_ALU54B, id_MULT18X18D)) {
+                } else if (uc->type.in(id_ALU54B, id_MULT18X18D, id_PRADD18A)) {
                     std::string port = user.port.str(ctx);
                     bool alu = uc->type == id_ALU54B;
                     if (port.substr(0, 3) == "SRI" || port.substr(0, 2) == "MA" || port.substr(0, 2) == "MB" ||
@@ -1002,7 +1016,8 @@ class Ecp5Packer
                                (alu && port.substr(0, 2) == "OP")) {
                         uc->params[ctx->id(port + "MUX")] = constval ? port : "INV";
                         uc->ports[user.port].net = nullptr;
-                    } else if (!alu && (port == "SOURCEA" || (port == "SOURCEB" && sourceb_shift(uc)))) {
+                    } else if (!alu && ((port == "SOURCEA" && (uc->type != id_PRADD18A || pradd_sourcea_shift(uc))) ||
+                                        (port == "SOURCEB" && sourceb_shift(uc)))) {
                         uc->params[ctx->id(port + "MUX")] = std::string(constval ? "1" : "0");
                         uc->ports[user.port].net = nullptr;
                     } else if (user.port.str(ctx).substr(0, 3) == "CLK" || user.port.str(ctx).substr(0, 2) == "CE" ||
@@ -1216,6 +1231,7 @@ class Ecp5Packer
     void pack_dsps()
     {
         std::vector<CellInfo *> mults;
+        std::vector<CellInfo *> pradds;
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
             if (ci->type == id_MULT18X18D) {
@@ -1315,6 +1331,43 @@ class Ecp5Packer
 
                 // Check existance of, and connectivity to, each MULT.
                 check_alu(ci, mult_a, mult_b);
+            } else if (ci->type == id_PRADD18A) {
+                pradds.push_back(ci);
+                for (auto sig : {"CLK", "CE", "RST"})
+                    for (int i = 0; i < 4; i++)
+                        autocreate_empty_port(ci, ctx->id(sig + std::to_string(i)));
+                autocreate_empty_port(ci, id_SOURCEA);
+                autocreate_empty_port(ci, id_OPPRE);
+                for (auto port : {"PA", "PB", "C", "SRIA", "SRIB"})
+                    for (int i = 0; i < 18; i++)
+                        autocreate_empty_port(ci, ctx->id(port + std::to_string(i)));
+                for (auto port : {"SRIA", "SRIB"}) {
+                    for (int i = 0; i < 18; i++) {
+                        NetInfo *net = ci->getPort(ctx->id(port + std::to_string(i)));
+                        if (net == nullptr || net->driver.cell == nullptr || is_dsp_const(net))
+                            continue;
+                        std::string src = std::string("SRO") + port[3] + std::to_string(i);
+                        if (net->driver.cell->type != id_PRADD18A || net->driver.port != ctx->id(src))
+                            log_error("PRADD18A '%s' input %s%d is driven by '%s' port %s, but it can only be driven "
+                                      "by %s of another PRADD18A.\n",
+                                      ci->name.c_str(ctx), port, i, net->driver.cell->name.c_str(ctx),
+                                      net->driver.port.c_str(ctx), src.c_str());
+                    }
+                }
+                for (auto port : {"SROA", "SROB"}) {
+                    for (int i = 0; i < 18; i++) {
+                        NetInfo *net = ci->getPort(ctx->id(port + std::to_string(i)));
+                        if (net == nullptr)
+                            continue;
+                        std::string dst = std::string("SRI") + port[3] + std::to_string(i);
+                        for (auto &usr : net->users)
+                            if (usr.cell->type != id_PRADD18A || usr.port != ctx->id(dst))
+                                log_error("PRADD18A '%s' output %s%d drives '%s' port %s, but it can only drive %s of "
+                                          "another PRADD18A.\n",
+                                          ci->name.c_str(ctx), port, i, usr.cell->name.c_str(ctx),
+                                          usr.port.c_str(ctx), dst.c_str());
+                    }
+                }
             }
         }
 
@@ -1355,10 +1408,92 @@ class Ecp5Packer
                      drv->name.c_str(ctx));
         }
 
+        for (CellInfo *ci : pradds) {
+            CellInfo *mult = nullptr;
+            for (int i = 0; i < 18; i++) {
+                NetInfo *po = ci->getPort(ctx->idf("PO%d", i));
+                if (po == nullptr)
+                    continue;
+                for (auto &usr : po->users) {
+                    if (usr.cell->type != id_MULT18X18D || usr.port != ctx->idf("A%d", i) ||
+                        (mult != nullptr && usr.cell != mult))
+                        log_error("PRADD18A '%s' output PO%d drives '%s' port %s, but the pre-adder's PO can only "
+                                  "drive A of one MULT18X18D (PO%d to A%d).\n",
+                                  ci->name.c_str(ctx), i, usr.cell->name.c_str(ctx), usr.port.c_str(ctx), i, i);
+                    mult = usr.cell;
+                }
+            }
+            if (mult == nullptr)
+                log_error("PRADD18A '%s' output PO doesn't drive a MULT18X18D's A input, the only place it can go.\n",
+                          ci->name.c_str(ctx));
+            for (int i = 0; i < 18; i++) {
+                NetInfo *a = mult->getPort(ctx->idf("A%d", i));
+                if (a != nullptr && a != ci->getPort(ctx->idf("PO%d", i)))
+                    log_error("MULT18X18D '%s' input A%d must be driven by PO%d of its pre-adder '%s' (with a pre-adder, "
+                              "the MULT's A is the pre-adder's output).\n",
+                              mult->name.c_str(ctx), i, i, ci->name.c_str(ctx));
+            }
+            auto check_shared = [&](IdString pport, IdString mport) {
+                NetInfo *pn = ci->getPort(pport), *mn = mult->getPort(mport);
+                if (pport == id_SOURCEA) {
+                    if (mn == nullptr || is_dsp_const(mn) || (pradd_sourcea_shift(ci) && is_dsp_const(pn)))
+                        return;
+                    if (pn == nullptr && pradd_sourcea_shift(ci))
+                        return;
+                } else if (pn == nullptr || mn == nullptr) {
+                    return;
+                }
+                if (pn == mn)
+                    return;
+                if (is_dsp_const(pn) && is_dsp_const(mn) && dsp_const_value(pn) == dsp_const_value(mn))
+                    return;
+                log_error("PRADD18A '%s' input %s and MULT18X18D '%s' input %s share a CIB input, so they must be "
+                          "driven by the same signal.\n",
+                          ci->name.c_str(ctx), pport.c_str(ctx), mult->name.c_str(ctx), mport.c_str(ctx));
+            };
+            for (int i = 0; i < 18; i++) {
+                check_shared(ctx->idf("PB%d", i), ctx->idf("B%d", i));
+                check_shared(ctx->idf("C%d", i), ctx->idf("C%d", i));
+            }
+            check_shared(id_SOURCEA, id_SOURCEA);
+
+            if (mult->cluster != ClusterId() && ctx->cells.at(mult->cluster)->type == id_ALU54B) {
+                bool left_mult = ((3 + mult->constr_z) & 3) == 0;
+                bool disabled = str_or_default(ci->params, id_FB_MUX, "SHIFT") == "DISABLED";
+                if (left_mult != disabled)
+                    log_error("PRADD18A '%s' feeds MULT18X18D '%s', which drives an ALU54B's %s input and so is a %s "
+                              "MULT18 of its DSP half, where the pre-adder needs FB_MUX=%s.\n",
+                              ci->name.c_str(ctx), mult->name.c_str(ctx), left_mult ? "MA" : "MB",
+                              left_mult ? "left" : "right", left_mult ? "DISABLED" : "SHIFT or SHIFT_BYPASS");
+            }
+
+            if (ci->attrs.count(id_BEL) != mult->attrs.count(id_BEL))
+                log_error("PRADD18A '%s' feeds MULT18X18D '%s': specify a fixed BEL for both or neither.\n",
+                          ci->name.c_str(ctx), mult->name.c_str(ctx));
+            if (!ci->attrs.count(id_BEL)) {
+                if (mult->cluster == ClusterId()) {
+                    mult->cluster = mult->name;
+                    mult->constr_x = mult->constr_y = mult->constr_z = 0;
+                }
+                CellInfo *root = ctx->cells.at(mult->cluster).get();
+                bool is_root = root == mult;
+                ci->cluster = mult->cluster;
+                ci->constr_x = is_root ? 0 : mult->constr_x;
+                ci->constr_y = is_root ? 0 : mult->constr_y;
+                ci->constr_z = (is_root ? 0 : mult->constr_z) + 8;
+                root->constr_children.push_back(ci);
+            }
+            log_info("DSP: Constraining PRADD18A '%s' to MULT18X18D '%s'\n", ci->name.c_str(ctx), mult->name.c_str(ctx));
+        }
+
         NetInfo *source_gnd = nullptr;
-        for (CellInfo *ci : mults) {
+        std::vector<CellInfo *> source_cells = mults;
+        source_cells.insert(source_cells.end(), pradds.begin(), pradds.end());
+        for (CellInfo *ci : source_cells) {
             for (IdString port : {id_SOURCEA, id_SOURCEB}) {
-                if (ci->ports.at(port).net != nullptr || port == id_SOURCEA || sourceb_shift(ci))
+                if (!ci->ports.count(port) || ci->ports.at(port).net != nullptr)
+                    continue;
+                if (ci->type == id_PRADD18A ? pradd_sourcea_shift(ci) : (port == id_SOURCEA || sourceb_shift(ci)))
                     continue;
                 if (source_gnd == nullptr) {
                     CellInfo *gnd = ctx->createCell(ctx->id("$PACKER_DSP_SOURCE_GND"), id_GND);
@@ -3341,6 +3476,22 @@ void Arch::assign_arch_info_for_cell(CellInfo *ci)
         ci->multInfo.uses_b = mode != "C_SHIFT";
         ci->multInfo.uses_c = mode != "B_SHIFT";
         ci->multInfo.uses_srib = mode == "B_SHIFT" || mode == "C_SHIFT";
+    } else if (ci->type == id_PRADD18A) {
+        static const char *regs[] = {"INPUTA", "INPUTB", "INPUTC", "OPPRE"};
+        static_assert(sizeof(regs) / sizeof(regs[0]) == ArchCellInfo::PRADD_REG_COUNT, "PRADD18A register list");
+        for (int i = 0; i < ArchCellInfo::PRADD_REG_COUNT; i++)
+            ci->praddInfo.clk[i] = get_dsp_clock(ci, regs[i]);
+        auto mode = [&](IdString param, const char *def, std::vector<std::string> values) {
+            std::string v = str_or_default(ci->params, param, def);
+            auto it = std::find(values.begin(), values.end(), v);
+            if (it == values.end())
+                log_error("PRADD18A %s has invalid %s '%s'\n", ci->name.c_str(this), param.c_str(this), v.c_str());
+            return uint8_t(it - values.begin());
+        };
+        ci->praddInfo.sourcea_mode = mode(id_SOURCEA_MODE, "A_SHIFT", {"A_SHIFT", "C_SHIFT", "A_C_DYNAMIC", "HIGHSPEED"});
+        ci->praddInfo.sourceb_mode = mode(id_SOURCEB_MODE, "SHIFT", {"SHIFT", "PARALLEL", "INTERNAL"});
+        ci->praddInfo.fb_mux = mode(id_FB_MUX, "SHIFT", {"DISABLED", "SHIFT", "SHIFT_BYPASS"});
+        ci->praddInfo.direct = mode(id_SYMMETRY_MODE, "DIRECT", {"DIRECT", "INTERNAL"}) == 0;
     } else if (ci->type == id_ALU54B) {
         static const char *regs[] = {"INPUTC0",     "INPUTC1",     "INPUTCFB",    "OPCODEIN_0",
                                      "OPCODEIN_1",  "OPCODEOP0_0", "OPCODEOP0_1", "OPCODEOP1_0",
