@@ -1220,6 +1220,29 @@ class Ecp5Packer
                 for (auto port : {"SRIA", "SRIB"})
                     for (int i = 0; i < 18; i++)
                         autocreate_empty_port(ci, ctx->id(port + std::to_string(i)));
+                for (auto port : {"SRIA", "SRIB"}) {
+                    for (int i = 0; i < 18; i++) {
+                        NetInfo *net = ci->getPort(ctx->id(port + std::to_string(i)));
+                        if (net == nullptr || net->driver.cell == nullptr ||
+                            net->driver.cell->type.in(id_GND, id_VCC, ctx->id("VLO"), ctx->id("VHI")))
+                            continue;
+                        std::string src = std::string("SRO") + port[3] + std::to_string(i);
+                        if (net->driver.cell->type != id_MULT18X18D || net->driver.port != ctx->id(src))
+                            log_error("MULT18X18D '%s' input %s%d is driven by '%s' port %s, but it can only be driven "
+                                      "by %s of another MULT18X18D.\n",
+                                      ci->name.c_str(ctx), port, i, net->driver.cell->name.c_str(ctx),
+                                      net->driver.port.c_str(ctx), src.c_str());
+                    }
+                }
+                NetInfo *signedp = ci->getPort(id_SIGNEDP);
+                if (signedp != nullptr) {
+                    for (auto &usr : signedp->users) {
+                        if (usr.cell->type != id_ALU54B || !usr.port.in(id_SIGNEDIA, id_SIGNEDIB))
+                            log_error("MULT18X18D '%s' output SIGNEDP drives '%s' port %s, but it can only drive "
+                                      "ALU54B SIGNEDIA/SIGNEDIB.\n",
+                                      ci->name.c_str(ctx), usr.cell->name.c_str(ctx), usr.port.c_str(ctx));
+                    }
+                }
             } else if (ci->type == id_ALU54B) {
                 for (auto sig : {"CLK", "CE", "RST"})
                     for (int i = 0; i < 4; i++)
@@ -1286,6 +1309,24 @@ class Ecp5Packer
                 }
                 ci->connectPort(port, source_gnd);
             }
+        }
+
+        auto is_low = [&](NetInfo *net) {
+            return net->driver.cell != nullptr && net->driver.cell->type.in(id_GND, ctx->id("VLO"));
+        };
+        for (CellInfo *ci : mults) {
+            std::string mode = str_or_default(ci->params, id_SOURCEB_MODE, "B_SHIFT");
+            for (auto chain : {std::make_pair(id_SOURCEA, id_SRIA0), std::make_pair(id_SOURCEB, ctx->id("SRIB0"))}) {
+                if (chain.first == id_SOURCEB && mode != "B_SHIFT" && mode != "C_SHIFT")
+                    continue;
+                if (ci->ports.at(chain.second).net != nullptr || is_low(ci->ports.at(chain.first).net))
+                    continue;
+                log_warning("MULT18X18D '%s' %s can select its shift input %s, which is unconnected: it reads "
+                            "the neighbouring MULT18X18D's shift output, or 0 at the start of a chain.\n",
+                            ci->name.c_str(ctx), chain.first.c_str(ctx), chain.second.c_str(ctx));
+            }
+            if (str_or_default(ci->params, ctx->id("CAS_MATCH_REG"), "FALSE") == "TRUE")
+                log_warning("MULT18X18D '%s' CAS_MATCH_REG=TRUE has no effect on ECP5.\n", ci->name.c_str(ctx));
         }
     }
 
