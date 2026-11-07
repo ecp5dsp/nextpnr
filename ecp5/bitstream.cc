@@ -1451,19 +1451,32 @@ struct ECP5Bitgen
         std::string m18 = "MULT18_" + std::to_string(x);
         write_dsp_reg(ci, tg, dsp, "INPUTA", true, true);
         write_dsp_reg(ci, tg, dsp, "INPUTB", true, true);
+        auto uses_c = [&](const CellInfo *c) {
+            if (str_or_default(c->params, id_REG_INPUTC_CLK, "NONE") != "NONE")
+                return true;
+            for (int i = 0; i < 9; i++)
+                if (c->getPort(ctx->idf("C%d", i)) != nullptr)
+                    return true;
+            return false;
+        };
+        CellInfo *partner = ctx->getBoundBelCell(ctx->getBelByLocation(Loc(loc.x, loc.y, (high ? 16 : 24) + x)));
+        bool partner_c_reg = partner != nullptr && partner->type == id_MULT9X9D &&
+                             str_or_default(partner->params, id_REG_INPUTC_CLK, "NONE") != "NONE";
         if (high && str_or_default(ci->params, id_REG_INPUTC_CLK, "NONE") != "NONE") {
-            CellInfo *lo = ctx->getBoundBelCell(ctx->getBelByLocation(Loc(loc.x, loc.y, 16 + x)));
+            CellInfo *lo = partner != nullptr && partner->type == id_MULT9X9D ? partner : nullptr;
             bool same = lo != nullptr;
             for (auto p : {id_REG_INPUTC_CLK, id_REG_INPUTC_CE, id_REG_INPUTC_RST})
                 same = same && str_or_default(lo->params, p, "") == str_or_default(ci->params, p, "");
-            if (!same)
+            if (lo == nullptr || !uses_c(lo))
+                write_dsp_reg(ci, tg, "MULT9L_" + std::to_string(x), "INPUTC", false, false);
+            else if (!same)
                 log_error("MULT9X9D '%s' at %s: a registered C input in the high half of a MULT18 site needs the "
-                          "low half's MULT9X9D to register C the same way.\n",
+                          "low half's MULT9X9D to register C the same way, or not to use C.\n",
                           ci->name.c_str(ctx), ctx->nameOfBel(ci->bel));
         }
         if (high)
             tg.config.add_enum(dsp + ".REG_INPUTC_CLK", str_or_default(ci->params, id_REG_INPUTC_CLK, "NONE"));
-        else
+        else if (!(partner_c_reg && !uses_c(ci)))
             write_dsp_reg(ci, tg, dsp, "INPUTC", false, false);
         write_dsp_reg(ci, tg, dsp, "PIPELINE", true, true);
         std::string out_rst;
