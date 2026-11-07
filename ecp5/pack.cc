@@ -235,7 +235,9 @@ class Ecp5Packer
             if (is_ff(ctx, ci)) {
                 NetInfo *di = ci->getPort(id_DI);
                 NetInfo *m = ci->getPort(id_M);
-                if (ci->ports.count(id_M) && (!m || !m->driver.cell)) {
+                if (ci->ports.count(id_M) &&
+                    (!m || !m->driver.cell ||
+                     (m->driver.cell->type.in(id_GND, id_VCC) && str_or_default(ci->params, id_LSRMODE, "LSR") != "PRLD"))) {
                     // M input is floating. Remove it, so renamePort doesn't hit trouble
                     ci->disconnectPort(id_M);
                     ci->ports.erase(id_M);
