@@ -502,6 +502,8 @@ def write_database(dev_name, chip, ddrg, endianness):
                 cls = arc.cls
                 if cls == 1 and "PCS" in snk_name or "DCU" in snk_name or "DCU" in src_name:
                    cls = 2
+                if cls == 0 and "_JROC" in src_name and "_JDSPC" in snk_name:
+                   cls = 3
                 bba.u8(cls, "pip_type")
                 bba.u16(arc.lutperm_flags, "lutperm_flags")
                 bba.u16(0, "padding")
