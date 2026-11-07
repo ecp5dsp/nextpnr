@@ -1318,7 +1318,12 @@ struct ECP5Bitgen
                 write_dsp_reg(ci, tg, dsp, "INPUTC", false, false);
         }
         write_dsp_reg(ci, tg, dsp, "PIPELINE", true, true);
-        if (half_alu(loc) == nullptr || str_or_default(ci->params, id_REG_OUTPUT_CLK, "NONE") != "NONE")
+        bool bypassed = half_alu(loc) != nullptr && str_or_default(ci->params, id_MULT_BYPASS, "DISABLED") == "ENABLED";
+        if (bypassed && str_or_default(ci->params, id_REG_OUTPUT_CLK, "NONE") != "NONE")
+            log_warning("MULT18X18D '%s' MULT_BYPASS=ENABLED: its output register is the ALU54B's, REG_OUTPUT_CLK is "
+                        "ignored.\n",
+                        ci->name.c_str(ctx));
+        if (half_alu(loc) == nullptr || (!bypassed && str_or_default(ci->params, id_REG_OUTPUT_CLK, "NONE") != "NONE"))
             write_dsp_reg(ci, tg, dsp, "OUTPUT", false, dsp == "MULT18_0" || dsp == "MULT18_4");
 
         tg.config.add_enum(dsp + ".CLK0_DIV", str_or_default(ci->params, id_CLK0_DIV, "ENABLED"));
@@ -1664,7 +1669,8 @@ struct ECP5Bitgen
         for (int k = 0; k < 2; k++) {
             CellInfo *mult = ctx->getBoundBelCell(ctx->getBelByLocation(Loc(loc.x - 3 + k, loc.y, loc.z - 3 + k)));
             mult_registered[k] = mult != nullptr && mult->type == id_MULT18X18D &&
-                                 str_or_default(mult->params, id_REG_OUTPUT_CLK, "NONE") != "NONE";
+                                 str_or_default(mult->params, id_REG_OUTPUT_CLK, "NONE") != "NONE" &&
+                                 str_or_default(mult->params, id_MULT_BYPASS, "DISABLED") != "ENABLED";
             if (registered && mult_registered[k])
                 log_error("MULT18X18D '%s' registers its output, but its output register holds part of the "
                           "registered result of ALU54B '%s'.\n",
