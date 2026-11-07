@@ -1278,6 +1278,28 @@ struct ECP5Bitgen
         return alu != nullptr && alu->type == id_ALU54B ? alu : nullptr;
     }
 
+    void check_half_highspeed_clk(CellInfo *ci)
+    {
+        Loc loc = ctx->getBelLocation(ci->bel);
+        int site = loc.z & 7, base = loc.x - (site & 1);
+        std::string mine = str_or_default(ci->params, id_HIGHSPEED_CLK, "NONE");
+        if (mine == "NONE")
+            return;
+        for (int s : {site & 4, (site & 4) + 1})
+            for (int z : {s, 16 + s, 24 + s}) {
+                BelId bel = ctx->getBelByLocation(Loc(base + (s & 1), loc.y, z));
+                CellInfo *other = bel != BelId() ? ctx->getBoundBelCell(bel) : nullptr;
+                if (other == nullptr || other == ci || !other->type.in(id_MULT18X18D, id_MULT9X9D))
+                    continue;
+                std::string theirs = str_or_default(other->params, id_HIGHSPEED_CLK, "NONE");
+                if (theirs != "NONE" && theirs != mine)
+                    log_error("%s '%s' HIGHSPEED_CLK=%s and %s '%s' HIGHSPEED_CLK=%s are in the same DSP half, "
+                              "which has one HIGHSPEED_CLK select.\n",
+                              ci->type.c_str(ctx), ci->name.c_str(ctx), mine.c_str(), other->type.c_str(ctx),
+                              other->name.c_str(ctx), theirs.c_str());
+            }
+    }
+
     void write_mult18(CellInfo *ci)
     {
         TileGroup tg;
@@ -1303,6 +1325,7 @@ struct ECP5Bitgen
         tg.config.add_enum(dsp + ".CLK1_DIV", str_or_default(ci->params, id_CLK1_DIV, "ENABLED"));
         tg.config.add_enum(dsp + ".CLK2_DIV", str_or_default(ci->params, id_CLK2_DIV, "ENABLED"));
         tg.config.add_enum(dsp + ".CLK3_DIV", str_or_default(ci->params, id_CLK3_DIV, "ENABLED"));
+        check_half_highspeed_clk(ci);
         tg.config.add_enum(dsp + ".HIGHSPEED_CLK", str_or_default(ci->params, id_HIGHSPEED_CLK, "NONE"));
         tg.config.add_enum(dsp + ".GSR", str_or_default(ci->params, id_GSR, "ENABLED"));
         std::string sourceb_mode = str_or_default(ci->params, id_SOURCEB_MODE, "B_SHIFT");
@@ -1458,6 +1481,7 @@ struct ECP5Bitgen
 
         for (auto clk : {"CLK0", "CLK1", "CLK2", "CLK3"})
             tg.config.add_enum(dsp + "." + clk + "_DIV", str_or_default(ci->params, ctx->id(clk + std::string("_DIV")), "ENABLED"));
+        check_half_highspeed_clk(ci);
         tg.config.add_enum(dsp + ".HIGHSPEED_CLK", str_or_default(ci->params, id_HIGHSPEED_CLK, "NONE"));
         tg.config.add_enum(dsp + ".GSR", str_or_default(ci->params, id_GSR, "ENABLED"));
         std::string sourceb_mode = str_or_default(ci->params, id_SOURCEB_MODE, "B_SHIFT");
