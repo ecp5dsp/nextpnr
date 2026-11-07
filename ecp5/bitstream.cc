@@ -1714,6 +1714,15 @@ struct ECP5Bitgen
         tg.config.add_enum(dsp + ".LEGACY", str_or_default(ci->params, id_LEGACY, "DISABLED"));
 
         tg.config.add_enum(dsp + ".MODE", "ALU54B");
+        bool cin_used = false, cfb_used = false;
+        for (int i = 0; i < 54; i++) {
+            cin_used |= ci->getPort(ctx->idf("CIN%d", i)) != nullptr;
+            cfb_used |= ci->getPort(ctx->idf("CFB%d", i)) != nullptr;
+        }
+        if (cin_used && cfb_used)
+            log_warning("ALU54B '%s' uses CFB and CIN: with its CFB register in use it reads CIN as all ones on "
+                        "hardware, so R and CO are wrong while OP selects CIN.\n",
+                        ci->name.c_str(ctx));
         NetInfo *signedcin = ci->getPort(id_SIGNEDCIN);
         bool signedcin_cas = signedcin != nullptr && signedcin->driver.cell != nullptr &&
                              signedcin->driver.cell->type == id_ALU54B && signedcin->driver.port == id_SIGNEDR;
