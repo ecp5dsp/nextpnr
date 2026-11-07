@@ -849,6 +849,8 @@ struct Arch : BaseArch<ArchRanges>
     bool is_pip_blocked(PipId pip) const
     {
         auto &pip_data = loc_info(pip)->pip_data[pip.index];
+        if (pip_data.pip_type == 3)
+            return true;
         uint16_t lp = pip_data.lutperm_flags;
         if (is_const_pip(lp)) {
             LogicTileStatus *lts = tile_status.at(tile_index(pip)).lts;
