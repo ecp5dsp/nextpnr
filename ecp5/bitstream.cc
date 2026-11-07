@@ -1617,8 +1617,26 @@ struct ECP5Bitgen
             write_dsp_reg(ci, tg, alu54, "OPCODEOP0_" + std::to_string(k), true, true);
             tg.config.add_enum(alu54 + ".REG_OPCODEIN_" + std::to_string(k) + "_CLK", "NONE");
         }
-        for (auto reg : {"OUTPUT", "INPUTCFB"})
-            write_dsp_reg(ci, tg, dsp, reg, false, false);
+        write_dsp_reg(ci, tg, dsp, "OUTPUT", false, false);
+        bool high = (loc.z & 7) == 3 || (loc.z & 7) == 7;
+        CellInfo *partner = ctx->getBoundBelCell(
+                ctx->getBelByLocation(high ? Loc(loc.x - 1, loc.y, loc.z - 9) : Loc(loc.x + 1, loc.y, loc.z + 9)));
+        if (partner != nullptr && partner->type != id_ALU24B)
+            partner = nullptr;
+        auto cfb_clocked = [&](const CellInfo *c) {
+            return c != nullptr && str_or_default(c->params, id_REG_INPUTCFB_CLK, "NONE") != "NONE";
+        };
+        if (cfb_clocked(ci) != cfb_clocked(partner))
+            log_error("ALU24B '%s' at %s uses CFB, but %s: the two ALU24Bs of a DSP half share the CFB register, "
+                      "which only works when both use it with the same CLK/CE/RST selects.\n",
+                      (cfb_clocked(ci) ? ci : partner)->name.c_str(ctx),
+                      ctx->nameOfBel((cfb_clocked(ci) ? ci : partner)->bel),
+                      partner == nullptr ? "the other ALU24B position of its half is empty"
+                                         : "the other ALU24B of its half doesn't");
+        if (high)
+            tg.config.add_enum(dsp + ".REG_INPUTCFB_CLK", str_or_default(ci->params, id_REG_INPUTCFB_CLK, "NONE"));
+        else
+            write_dsp_reg(ci, tg, dsp, "INPUTCFB", false, false);
         for (auto clk : {"CLK0", "CLK1", "CLK2", "CLK3"})
             tg.config.add_enum(dsp + "." + clk + "_DIV", str_or_default(ci->params, ctx->id(clk + std::string("_DIV")), "ENABLED"));
         tg.config.add_enum(dsp + ".GSR", str_or_default(ci->params, id_GSR, "ENABLED"));
