@@ -1216,18 +1216,6 @@ struct ECP5Bitgen
     static const std::vector<std::pair<std::string, std::string>> &dsp_shared_selects()
     {
         static const std::vector<std::pair<std::string, std::string>> shared = {
-                {"ALU54_3.REG_FLAG_CE", "ALU54_3.REG_OUTPUT1_CE"},
-                {"ALU54_3.REG_FLAG_CE", "MULT18_1.REG_OUTPUT_CE"},
-                {"ALU54_3.REG_OUTPUT0_CE", "MULT18_0.REG_OUTPUT_CE"},
-                {"ALU54_3.REG_OUTPUT0_CE", "MULT18_1.REG_OUTPUT_CE"},
-                {"ALU54_3.REG_OUTPUT1_CE", "MULT18_0.REG_OUTPUT_CE"},
-                {"ALU54_3.REG_OUTPUT1_CE", "MULT18_1.REG_OUTPUT_CE"},
-                {"ALU54_3.REG_FLAG_RST", "ALU54_3.REG_OUTPUT1_RST"},
-                {"ALU54_3.REG_FLAG_RST", "MULT18_1.REG_OUTPUT_RST"},
-                {"ALU54_3.REG_OUTPUT0_RST", "MULT18_1.REG_OUTPUT_RST"},
-                {"ALU54_3.REG_OUTPUT1_RST", "MULT18_1.REG_OUTPUT_RST"},
-                {"ALU54_3.REG_OUTPUT0_RST", "MULT18_0.REG_OUTPUT_RST"},
-                {"ALU54_3.REG_OUTPUT1_RST", "MULT18_0.REG_OUTPUT_RST"},
                 {"ALU54_3.REG_INPUTC0_CE", "ALU54_3.REG_INPUTCFB_CE"},
                 {"ALU54_3.REG_INPUTC0_CE", "MULT18_0.REG_INPUTC_CE"},
                 {"ALU54_3.REG_INPUTC1_CE", "ALU54_3.REG_INPUTCFB_CE"},
@@ -1262,13 +1250,6 @@ struct ECP5Bitgen
                     auto fa = block.second.find(a), fb = block.second.find(b);
                     if (fa == block.second.end() || fb == block.second.end() || fa->second.first == fb->second.first)
                         continue;
-                    if (pair.second == "MULT18_0.REG_OUTPUT_RST") {
-                        std::string alu_reg = pair.first.substr(strlen("ALU54_3."));
-                        alu_reg = alu_reg.substr(0, alu_reg.size() - strlen("RST")) + "CLK";
-                        const CellInfo *alu = ctx->cells.at(fa->second.second).get();
-                        if (str_or_default(alu->params, ctx->id(alu_reg), "NONE") == "NONE")
-                            continue;
-                    }
                     log_error("DSP '%s' %s=%s and '%s' %s=%s share a select and must be the same.\n",
                               fa->second.second.c_str(ctx), a.c_str(), fa->second.first.c_str(),
                               fb->second.second.c_str(ctx), b.c_str(), fb->second.first.c_str());
@@ -1315,21 +1296,8 @@ struct ECP5Bitgen
                 write_dsp_reg(ci, tg, dsp, "INPUTC", false, false);
         }
         write_dsp_reg(ci, tg, dsp, "PIPELINE", true, true);
-        std::string out_rst;
-        {
-            bool first = loc.z == 0 || loc.z == 4;
-            CellInfo *alu = half_alu(loc);
-            if (alu != nullptr) {
-                std::vector<std::pair<IdString, IdString>> regs = {{id_REG_OUTPUT0_CLK, id_REG_OUTPUT0_RST},
-                                                                   {id_REG_OUTPUT1_CLK, id_REG_OUTPUT1_RST}};
-                if (!first)
-                    regs.push_back({id_REG_FLAG_CLK, id_REG_FLAG_RST});
-                for (auto &reg : regs)
-                    if (out_rst.empty() && str_or_default(alu->params, reg.first, "NONE") != "NONE")
-                        out_rst = str_or_default(alu->params, reg.second, "RST0");
-            }
-        }
-        write_dsp_reg(ci, tg, dsp, "OUTPUT", false, dsp == "MULT18_0" || dsp == "MULT18_4", out_rst);
+        if (half_alu(loc) == nullptr || str_or_default(ci->params, id_REG_OUTPUT_CLK, "NONE") != "NONE")
+            write_dsp_reg(ci, tg, dsp, "OUTPUT", false, dsp == "MULT18_0" || dsp == "MULT18_4");
 
         tg.config.add_enum(dsp + ".CLK0_DIV", str_or_default(ci->params, id_CLK0_DIV, "ENABLED"));
         tg.config.add_enum(dsp + ".CLK1_DIV", str_or_default(ci->params, id_CLK1_DIV, "ENABLED"));
@@ -1630,6 +1598,48 @@ struct ECP5Bitgen
         cc.tilegroups.push_back(tg);
     }
 
+    void write_alu54_outputs(CellInfo *ci, TileGroup &tg)
+    {
+        Loc loc = ctx->getBelLocation(ci->bel);
+        int m0 = loc.z - 3, m1 = loc.z - 2;
+        bool registered = false;
+        for (auto reg : {"OUTPUT0", "OUTPUT1", "FLAG"})
+            registered |= str_or_default(ci->params, ctx->id("REG_" + std::string(reg) + "_CLK"), "NONE") != "NONE";
+        bool mult_registered[2] = {false, false};
+        for (int k = 0; k < 2; k++) {
+            CellInfo *mult = ctx->getBoundBelCell(ctx->getBelByLocation(Loc(loc.x - 3 + k, loc.y, loc.z - 3 + k)));
+            mult_registered[k] = mult != nullptr && mult->type == id_MULT18X18D &&
+                                 str_or_default(mult->params, id_REG_OUTPUT_CLK, "NONE") != "NONE";
+            if (registered && mult_registered[k])
+                log_error("MULT18X18D '%s' registers its output, but its output register holds part of the "
+                          "registered result of ALU54B '%s'.\n",
+                          mult->name.c_str(ctx), ci->name.c_str(ctx));
+        }
+        const std::vector<std::pair<std::string, std::string>> segments = {
+                {"MULT9L_" + std::to_string(m0), "OUTPUT0"},
+                {"MULT9H_" + std::to_string(m0), "OUTPUT1"},
+                {"MULT9L_" + std::to_string(m1), "OUTPUT1"},
+                {"MULT9H_" + std::to_string(m1), "FLAG"},
+        };
+        for (size_t i = 0; i < segments.size(); i++) {
+            auto &seg = segments[i];
+            if (mult_registered[i / 2])
+                continue;
+            std::string clk = str_or_default(ci->params, ctx->id("REG_" + seg.second + "_CLK"), "NONE");
+            tg.config.add_enum(seg.first + ".REG_OUTPUT_CLK", clk);
+            if (clk == "NONE") {
+                std::string rst = unclocked_dsp_reset(ci, seg.second, "RST3");
+                if (rst != "RST3")
+                    tg.config.add_enum(seg.first + ".REG_OUTPUT_RST", rst);
+                continue;
+            }
+            tg.config.add_enum(seg.first + ".REG_OUTPUT_CE",
+                               str_or_default(ci->params, ctx->id("REG_" + seg.second + "_CE"), "CE0"));
+            tg.config.add_enum(seg.first + ".REG_OUTPUT_RST",
+                               str_or_default(ci->params, ctx->id("REG_" + seg.second + "_RST"), "RST0"));
+        }
+    }
+
     void write_alu54(CellInfo *ci)
     {
         TileGroup tg;
@@ -1658,8 +1668,7 @@ struct ECP5Bitgen
             write_dsp_reg(ci, tg, dsp, reg, true, true);
         tg.config.add_enum(dsp + ".REG_OPCODEOP1_0_CLK", str_or_default(ci->params, id_REG_OPCODEOP1_0_CLK, "NONE"));
         tg.config.add_enum(dsp + ".REG_OPCODEOP1_1_CLK", str_or_default(ci->params, id_REG_OPCODEOP1_1_CLK, "NONE"));
-        for (auto reg : {"OUTPUT0", "OUTPUT1", "FLAG"})
-            write_dsp_reg(ci, tg, dsp, reg, false, false);
+        write_alu54_outputs(ci, tg);
         tg.config.add_enum(dsp + ".MCPAT_SOURCE", str_or_default(ci->params, id_MCPAT_SOURCE, "STATIC"));
         tg.config.add_enum(dsp + ".MASKPAT_SOURCE", str_or_default(ci->params, id_MASKPAT_SOURCE, "STATIC"));
         tg.config.add_word(dsp + ".MASK01", parse_init_str(str_or_default(ci->params, id_MASK01, "0x00000000000000"),
