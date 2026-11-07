@@ -278,8 +278,30 @@ bool Arch::is_dsp9_pair_valid(CellInfo *cell) const
         return same_net(id_SIGNEDA) && same_net(id_SIGNEDB) && same_net(id_SOURCEA) && same_net(id_SOURCEB) &&
                same_param(id_SOURCEB_MODE, "B_SHIFT") && same_param(id_RESETMODE, "SYNC") && same_reg("INPUTA") &&
                same_reg("INPUTB") && same_reg("PIPELINE");
+    auto uses = [&](const CellInfo *c, const char *bus) {
+        for (int i = 0; i < 24; i++) {
+            const NetInfo *n = c->getPort(getCtx()->idf("%s%d", bus, i));
+            if (n == nullptr)
+                continue;
+            if (bus[0] != 'R')
+                return true;
+            for (auto &usr : n->users)
+                if (usr.port.str(getCtx()).compare(0, 3, "CFB") != 0)
+                    return true;
+        }
+        return false;
+    };
+    auto same_cfb = [&]() {
+        bool ca = str_or_default(cell->params, id_REG_INPUTCFB_CLK, "NONE") != "NONE";
+        bool cb = str_or_default(other->params, id_REG_INPUTCFB_CLK, "NONE") != "NONE";
+        return !ca || !cb ||
+               (reg_net(cell, "INPUTCFB", "CLK", "NONE") == reg_net(other, "INPUTCFB", "CLK", "NONE") &&
+                reg_net(cell, "INPUTCFB", "CE", "CE0") == reg_net(other, "INPUTCFB", "CE", "CE0") &&
+                reg_net(cell, "INPUTCFB", "RST", "RST0") == reg_net(other, "INPUTCFB", "RST", "RST0"));
+    };
     if (cell->type == id_ALU24B)
-        return same_net(id_OPADDNSUB) && same_reg("OUTPUT") && same_reg("OPCODE_0") && same_reg("OPCODE_1");
+        return same_net(id_OPADDNSUB) && same_reg("OUTPUT") && same_reg("OPCODE_0") && same_reg("OPCODE_1") &&
+               same_cfb() && !(uses(cell, "CO") && uses(other, "R")) && !(uses(cell, "R") && uses(other, "CO"));
     return same_net(id_SOURCEA) && same_net(id_OPPRE);
 }
 
