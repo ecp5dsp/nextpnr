@@ -1444,7 +1444,8 @@ class HeAPPlacer
                         }
                     }
                     ctx->bindBel(target.second, target.first, STRENGTH_STRONG);
-                    moves_made[target.second] = bound;
+                    if (!moves_made.count(target.second))
+                        moves_made[target.second] = bound;
                 }
                 // Check that the move we have made is legal
                 for (auto &move : moves_made) {
