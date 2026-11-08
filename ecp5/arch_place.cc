@@ -249,9 +249,11 @@ bool Arch::dsp_link_loc(Loc from, DspLink kind, bool reverse, int dx, int dz, Lo
     static const std::vector<Step> mult_b = {{0, 0, 1}, {1, 0, 4}, {4, 0, 5}, {5, 1, 0}};
     static const std::vector<Step> pradd_b = {{1, 0, 0}, {4, 0, 1}, {5, 0, 4}, {0, -1, 5}};
     static const std::vector<Step> cin = {{2, 0, 6}, {3, 0, 7}, {6, 1, 2}, {7, 1, 3}};
+    static const std::vector<Step> cfb = {{6, 0, 2}, {7, 0, 3}};
     const std::vector<Step> &steps = kind == DSP_LINK_MULT_B    ? mult_b
                                      : kind == DSP_LINK_PRADD_B ? pradd_b
                                      : kind == DSP_LINK_CIN     ? cin
+                                     : kind == DSP_LINK_CFB     ? cfb
                                                                 : mult_a;
     auto row = dsp_block_cols.find(from.y);
     if (row == dsp_block_cols.end())
@@ -390,7 +392,8 @@ bool Arch::is_dsp9_pair_valid(CellInfo *cell) const
             if (bus[0] != 'R')
                 return true;
             for (auto &usr : n->users)
-                if (usr.port.str(getCtx()).compare(0, 3, "CFB") != 0)
+                if (usr.port.str(getCtx()).compare(0, 3, "CFB") != 0 &&
+                    usr.port.str(getCtx()).compare(0, 3, "CIN") != 0)
                     return true;
         }
         return false;

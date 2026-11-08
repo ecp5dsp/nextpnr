@@ -1771,6 +1771,8 @@ class Ecp5Packer
                 {id_PRADD9A, "SRIB", "SROB", 9, Arch::DSP_LINK_PRADD_B},
                 {id_ALU54B, "CIN", "R", 54, Arch::DSP_LINK_CIN},
                 {id_ALU24B, "CIN", "R", 24, Arch::DSP_LINK_CIN},
+                {id_ALU54B, "CFB", "R", 54, Arch::DSP_LINK_CFB},
+                {id_ALU24B, "CFB", "R", 24, Arch::DSP_LINK_CFB},
         };
         struct Edge
         {
@@ -1796,7 +1798,7 @@ class Ecp5Packer
                     continue;
                 for (int i = 0; i < spec.width; i++) {
                     NetInfo *net = ci->getPort(ctx->idf("%s%d", spec.out, i));
-                    if (net == nullptr || spec.kind == Arch::DSP_LINK_CIN)
+                    if (net == nullptr || spec.kind == Arch::DSP_LINK_CIN || spec.kind == Arch::DSP_LINK_CFB)
                         continue;
                     for (auto &usr : net->users)
                         if (usr.cell->type != ci->type || usr.port != ctx->idf("%s%d", spec.in, i))
@@ -1811,14 +1813,15 @@ class Ecp5Packer
                     if (net == nullptr || net->driver.cell == nullptr || is_dsp_const(net))
                         continue;
                     if (net->driver.cell->type != ci->type || net->driver.port != ctx->idf("%s%d", spec.out, i) ||
-                        (drv != nullptr && net->driver.cell != drv) || net->driver.cell == ci)
+                        (drv != nullptr && net->driver.cell != drv) ||
+                        (net->driver.cell == ci && spec.kind != Arch::DSP_LINK_CFB))
                         log_error("%s '%s' input %s%d must be driven by %s%d of the %s before it in the chain (one "
                                   "%s for all of %s).\n",
                                   ci->type.c_str(ctx), ci->name.c_str(ctx), spec.in, i, spec.out, i,
                                   ci->type.c_str(ctx), ci->type.c_str(ctx), spec.in);
                     drv = net->driver.cell;
                 }
-                if (drv == nullptr)
+                if (drv == nullptr || drv == ci)
                     continue;
                 auto key = std::make_pair(drv->name, int(spec.kind));
                 if (sinks.count(key))
@@ -1826,11 +1829,64 @@ class Ecp5Packer
                               drv->type.c_str(ctx), drv->name.c_str(ctx), spec.out, sinks.at(key)->name.c_str(ctx),
                               ci->name.c_str(ctx));
                 sinks[key] = ci;
+                if (spec.kind == Arch::DSP_LINK_CFB && ci->type == id_ALU24B)
+                    log_warning("ALU24B '%s' takes CFB from the R of ALU24B '%s': on hardware its CO then reads 0.\n",
+                                ci->name.c_str(ctx), drv->name.c_str(ctx));
                 edges.push_back({drv, ci, spec.kind, 0, 0});
                 chained.at(index.at(ci->name)) = true;
                 chained.at(index.at(drv->name)) = true;
             }
         }
+        auto cfb_sel = [&](const CellInfo *c) {
+            std::vector<const NetInfo *> sel;
+            for (auto sig :
+                 {std::make_pair("CLK", "NONE"), std::make_pair("CE", "CE0"), std::make_pair("RST", "RST0")}) {
+                std::string p = str_or_default(c->params, ctx->idf("REG_INPUTCFB_%s", sig.first), sig.second);
+                sel.push_back(p == "NONE" ? nullptr : c->getPort(ctx->id(p)));
+            }
+            return std::make_pair(c->getPort(id_OPADDNSUB), sel);
+        };
+        std::vector<CellInfo *> unpaired;
+        for (CellInfo *ci : dsps) {
+            if (ci->type != id_ALU24B || ci->attrs.count(id_BEL) ||
+                str_or_default(ci->params, id_REG_INPUTCFB_CLK, "NONE") == "NONE")
+                continue;
+            auto uses = [&](const CellInfo *c, const char *bus) {
+                for (int i = 0; i < 24; i++) {
+                    const NetInfo *n = c->getPort(ctx->idf("%s%d", bus, i));
+                    if (n == nullptr)
+                        continue;
+                    if (bus[0] != 'R')
+                        return true;
+                    for (auto &usr : n->users)
+                        if (usr.port.str(ctx).compare(0, 3, "CFB") != 0 && usr.port.str(ctx).compare(0, 3, "CIN") != 0)
+                            return true;
+                }
+                return false;
+            };
+            auto it = std::find_if(unpaired.begin(), unpaired.end(), [&](CellInfo *o) {
+                return alu24_high.at(o->name) != alu24_high.at(ci->name) && cfb_sel(o) == cfb_sel(ci) &&
+                       str_or_default(o->params, id_OPCINSEL, "0") == str_or_default(ci->params, id_OPCINSEL, "0") &&
+                       !(uses(o, "CO") && uses(ci, "R")) && !(uses(o, "R") && uses(ci, "CO"));
+            });
+            if (it == unpaired.end()) {
+                unpaired.push_back(ci);
+                continue;
+            }
+            CellInfo *lo = alu24_high.at(ci->name) ? *it : ci, *hi = alu24_high.at(ci->name) ? ci : *it;
+            unpaired.erase(it);
+            edges.push_back({lo, hi, Arch::DSP_LINK_OFFSET, 1, 9});
+            chained.at(index.at(lo->name)) = true;
+            chained.at(index.at(hi->name)) = true;
+            log_info("DSP: Constraining ALU24Bs '%s' and '%s' to one DSP half, as they share its CFB register\n",
+                     lo->name.c_str(ctx), hi->name.c_str(ctx));
+        }
+        for (CellInfo *ci : unpaired)
+            log_error("ALU24B '%s' uses CFB, but no other ALU24B with the same OPADDNSUB, OPCINSEL and CFB CLK/CE/RST "
+                      "can share "
+                      "its DSP half: the two ALU24Bs of a half share the CFB register, which only works when both use "
+                      "it with the same selects (and not with one outputting CO and the other R).\n",
+                      ci->name.c_str(ctx));
         for (CellInfo *ci : dsps)
             if (ci->cluster != ClusterId() && ci->cluster != ci->name)
                 edges.push_back(
@@ -1969,7 +2025,7 @@ class Ecp5Packer
     // Check ALU54B is correctly connected to two MULT18X18Ds.
     void pack_alu24s(const std::vector<CellInfo *> &alus)
     {
-        dict<IdString, bool> high;
+        dict<IdString, bool> &high = alu24_high;
         std::map<NetInfo *, int> op_count;
         std::function<bool(CellInfo *)> is_high = [&](CellInfo *ci) -> bool {
             if (high.count(ci->name))
@@ -3875,6 +3931,7 @@ class Ecp5Packer
 
     pool<IdString> packed_cells;
     std::vector<std::unique_ptr<CellInfo>> new_cells;
+    dict<IdString, bool> alu24_high;
 };
 // Main pack function
 bool Arch::pack()
