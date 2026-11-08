@@ -223,6 +223,110 @@ std::vector<Loc> Arch::dsp_block_bels(int block_x, int block_y) const
     return locs;
 }
 
+void Arch::init_dsp_block_cols()
+{
+    dsp_block_cols.clear();
+    for (BelId bel : getBels()) {
+        Loc loc = getBelLocation(bel);
+        if (getBelType(bel) == id_MULT18X18D && loc.z == 0)
+            dsp_block_cols[loc.y].push_back(loc.x);
+    }
+    for (auto &row : dsp_block_cols)
+        std::sort(row.second.begin(), row.second.end());
+}
+
+bool Arch::dsp_link_loc(Loc from, DspLink kind, bool reverse, int dx, int dz, Loc &to) const
+{
+    if (kind == DSP_LINK_OFFSET) {
+        to = reverse ? Loc(from.x - dx, from.y, from.z - dz) : Loc(from.x + dx, from.y, from.z + dz);
+        return true;
+    }
+    struct Step
+    {
+        int from_col, block_step, to_col;
+    };
+    static const std::vector<Step> mult_a = {{0, 0, 1}, {4, 0, 5}};
+    static const std::vector<Step> mult_b = {{0, 0, 1}, {1, 0, 4}, {4, 0, 5}, {5, 1, 0}};
+    static const std::vector<Step> pradd_b = {{1, 0, 0}, {4, 0, 1}, {5, 0, 4}, {0, -1, 5}};
+    static const std::vector<Step> cin = {{2, 0, 6}, {3, 0, 7}, {6, 1, 2}, {7, 1, 3}};
+    const std::vector<Step> &steps = kind == DSP_LINK_MULT_B    ? mult_b
+                                     : kind == DSP_LINK_PRADD_B ? pradd_b
+                                     : kind == DSP_LINK_CIN     ? cin
+                                                                : mult_a;
+    auto row = dsp_block_cols.find(from.y);
+    if (row == dsp_block_cols.end())
+        return false;
+    const std::vector<int> &cols = row->second;
+    int col = from.z & 7;
+    auto it = std::lower_bound(cols.begin(), cols.end(), from.x - col);
+    if (it == cols.end() || *it != from.x - col)
+        return false;
+    int block = int(it - cols.begin());
+    for (const Step &s : steps) {
+        if ((reverse ? s.to_col : s.from_col) != col)
+            continue;
+        int next = block + (reverse ? -s.block_step : s.block_step);
+        if (next < 0 || next >= int(cols.size()))
+            return false;
+        int new_col = reverse ? s.from_col : s.to_col;
+        to = Loc(cols.at(next) + new_col, from.y, from.z - col + new_col);
+        return true;
+    }
+    return false;
+}
+
+bool Arch::getClusterPlacement(ClusterId cluster, BelId root_bel,
+                               std::vector<std::pair<CellInfo *, BelId>> &placement) const
+{
+    auto found = dsp_clusters.find(cluster);
+    if (found == dsp_clusters.end())
+        return BaseArch::getClusterPlacement(cluster, root_bel, placement);
+    const DspCluster &dc = found->second;
+    placement.clear();
+    if (root_bel == BelId() || !isValidBelForCellType(dc.cells.at(0)->type, root_bel))
+        return false;
+    std::vector<Loc> locs(dc.cells.size());
+    locs.at(0) = getBelLocation(root_bel);
+    placement.emplace_back(dc.cells.at(0), root_bel);
+    for (size_t i = 0; i < dc.edges.size(); i++) {
+        const DspClusterEdge &e = dc.edges.at(i);
+        Loc loc;
+        if (!dsp_link_loc(locs.at(e.from), e.kind, e.reverse, e.dx, e.dz, loc))
+            return false;
+        if (i + 1 < dc.cells.size()) {
+            BelId bel = getBelByLocation(loc);
+            if (bel == BelId() || !isValidBelForCellType(dc.cells.at(e.to)->type, bel))
+                return false;
+            for (auto &p : placement)
+                if (p.second == bel)
+                    return false;
+            locs.at(e.to) = loc;
+            placement.emplace_back(dc.cells.at(e.to), bel);
+        } else if (loc != locs.at(e.to)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Loc Arch::getClusterOffset(const CellInfo *cell) const
+{
+    if (cell->cluster != ClusterId() && dsp_clusters.count(cell->cluster)) {
+        const CellInfo *root = getClusterRootCell(cell->cluster);
+        std::vector<std::pair<CellInfo *, BelId>> placement;
+        if (root->bel != BelId() && getClusterPlacement(cell->cluster, root->bel, placement)) {
+            Loc root_loc = getBelLocation(root->bel);
+            for (auto &p : placement) {
+                if (p.first == cell) {
+                    Loc loc = getBelLocation(p.second);
+                    return Loc(loc.x - root_loc.x, loc.y - root_loc.y, 0);
+                }
+            }
+        }
+    }
+    return BaseArch::getClusterOffset(cell);
+}
+
 bool Arch::is_dsp_half_mode_valid(CellInfo *cell) const
 {
     Loc loc = cell->getLocation();

@@ -1124,6 +1124,35 @@ struct Arch : BaseArch<ArchRanges>
     bool is_dsp9_pair_valid(CellInfo *cell) const;
     void remap_dsp_blocks();
     void remap_dsp_cell(CellInfo *ci, const std::array<IdString, 4> &ports, std::array<NetInfo *, 4> &assigned_nets);
+
+    enum DspLink : uint8_t
+    {
+        DSP_LINK_OFFSET,
+        DSP_LINK_MULT_A,
+        DSP_LINK_MULT_B,
+        DSP_LINK_PRADD_A,
+        DSP_LINK_PRADD_B,
+        DSP_LINK_CIN,
+    };
+    struct DspClusterEdge
+    {
+        int from, to;
+        DspLink kind;
+        bool reverse;
+        int dx, dz;
+    };
+    struct DspCluster
+    {
+        std::vector<CellInfo *> cells;
+        std::vector<DspClusterEdge> edges;
+    };
+    dict<ClusterId, DspCluster> dsp_clusters;
+    dict<int, std::vector<int>> dsp_block_cols;
+    void init_dsp_block_cols();
+    bool dsp_link_loc(Loc from, DspLink kind, bool reverse, int dx, int dz, Loc &to) const;
+    bool getClusterPlacement(ClusterId cluster, BelId root_bel,
+                             std::vector<std::pair<CellInfo *, BelId>> &placement) const override;
+    Loc getClusterOffset(const CellInfo *cell) const override;
 };
 
 NEXTPNR_NAMESPACE_END

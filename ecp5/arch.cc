@@ -664,6 +664,7 @@ bool Arch::place()
         cfg.cellGroups.back().insert(id_TRELLIS_FF);
         cfg.cellGroups.back().insert(id_TRELLIS_RAMW);
         cfg.placeAllAtOnce = true;
+        cfg.chainRipup = !dsp_clusters.empty();
 
         cfg.beta = 0.75;
 

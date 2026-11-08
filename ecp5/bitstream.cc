@@ -1359,8 +1359,7 @@ struct ECP5Bitgen
                 cfb_used |= alu->getPort(ctx->id("CFB" + std::to_string(i))) != nullptr;
             tg.config.add_enum("ALU54_" + std::to_string(alu_z) + (hi ? ".CFBHI" : ".CFBLO"), cfb_used ? "ON" : "OFF");
         }
-        if (str_or_default(ci->params, id_REG_OUTPUT_CLK, "NONE") == "NONE" &&
-            (ci->cluster == ClusterId() || ctx->cells.at(ci->cluster)->type != id_ALU54B))
+        if (str_or_default(ci->params, id_REG_OUTPUT_CLK, "NONE") == "NONE" && half_alu(loc) == nullptr)
             tg.config.add_enum(dsp + ".CIBOUT_BYP", "ON");
 
         if (loc.z < 4)

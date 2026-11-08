@@ -1520,26 +1520,6 @@ class Ecp5Packer
                     log_error("ALU54B '%s' input CIN%d must be driven by R%d of ALU54B '%s'\n", ci->name.c_str(ctx), i, i,
                               drv->name.c_str(ctx));
             }
-            if (ci->attrs.count(id_BEL) != drv->attrs.count(id_BEL))
-                log_error("ALU54B '%s' cascades from ALU54B '%s': specify a fixed BEL for both or neither.\n",
-                          ci->name.c_str(ctx), drv->name.c_str(ctx));
-            if (ci->attrs.count(id_BEL))
-                continue;
-            if (drv->cluster != drv->name)
-                log_error("ALU54B '%s' cascades from '%s' into the next DSP block, which requires fixed BELs "
-                          "for all the ALU54Bs and MULT18X18Ds in the chain.\n",
-                          ci->name.c_str(ctx), drv->name.c_str(ctx));
-            std::vector<CellInfo *> moved = ci->constr_children;
-            moved.push_back(ci);
-            for (CellInfo *c : moved) {
-                c->cluster = drv->name;
-                c->constr_x += 4;
-                c->constr_z += 4;
-                drv->constr_children.push_back(c);
-            }
-            ci->constr_children.clear();
-            log_info("DSP: Constraining ALU54B '%s' to cascade from ALU54B '%s'\n", ci->name.c_str(ctx),
-                     drv->name.c_str(ctx));
         }
 
         for (CellInfo *ci : pradds) {
@@ -1702,6 +1682,8 @@ class Ecp5Packer
             log_info("DSP: Constraining PRADD9A '%s' to MULT9X9D '%s'\n", ci->name.c_str(ctx), mult->name.c_str(ctx));
         }
 
+        pack_dsp_chains();
+
         NetInfo *source_gnd = nullptr;
         std::vector<CellInfo *> source_cells = mults;
         source_cells.insert(source_cells.end(), pradds.begin(), pradds.end());
@@ -1766,6 +1748,221 @@ class Ecp5Packer
                 log_warning("%s '%s' SOURCEA_MODE=HIGHSPEED: A and C alternate on HIGHSPEED_CLK, whose paths aren't "
                             "timed; it needs a clock related to the registers' (not checked).\n",
                             ci->type.c_str(ctx), ci->name.c_str(ctx));
+        }
+    }
+
+    void pack_dsp_chains()
+    {
+        struct ChainSpec
+        {
+            IdString type;
+            const char *in, *out;
+            int width;
+            Arch::DspLink kind;
+        };
+        const std::vector<ChainSpec> specs = {
+                {id_MULT18X18D, "SRIA", "SROA", 18, Arch::DSP_LINK_MULT_A},
+                {id_MULT18X18D, "SRIB", "SROB", 18, Arch::DSP_LINK_MULT_B},
+                {id_MULT9X9D, "SRIA", "SROA", 9, Arch::DSP_LINK_MULT_A},
+                {id_MULT9X9D, "SRIB", "SROB", 9, Arch::DSP_LINK_MULT_B},
+                {id_PRADD18A, "SRIA", "SROA", 18, Arch::DSP_LINK_PRADD_A},
+                {id_PRADD18A, "SRIB", "SROB", 18, Arch::DSP_LINK_PRADD_B},
+                {id_PRADD9A, "SRIA", "SROA", 9, Arch::DSP_LINK_PRADD_A},
+                {id_PRADD9A, "SRIB", "SROB", 9, Arch::DSP_LINK_PRADD_B},
+                {id_ALU54B, "CIN", "R", 54, Arch::DSP_LINK_CIN},
+                {id_ALU24B, "CIN", "R", 24, Arch::DSP_LINK_CIN},
+        };
+        struct Edge
+        {
+            CellInfo *from, *to;
+            Arch::DspLink kind;
+            int dx, dz;
+        };
+        std::vector<CellInfo *> dsps;
+        dict<IdString, int> index;
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->type.in(id_MULT18X18D, id_MULT9X9D, id_PRADD18A, id_PRADD9A, id_ALU54B, id_ALU24B)) {
+                index[ci->name] = int(dsps.size());
+                dsps.push_back(ci);
+            }
+        }
+        std::vector<Edge> edges;
+        std::vector<bool> chained(dsps.size(), false);
+        dict<std::pair<IdString, int>, CellInfo *> sinks;
+        for (CellInfo *ci : dsps) {
+            for (const ChainSpec &spec : specs) {
+                if (ci->type != spec.type)
+                    continue;
+                for (int i = 0; i < spec.width; i++) {
+                    NetInfo *net = ci->getPort(ctx->idf("%s%d", spec.out, i));
+                    if (net == nullptr || spec.kind == Arch::DSP_LINK_CIN)
+                        continue;
+                    for (auto &usr : net->users)
+                        if (usr.cell->type != ci->type || usr.port != ctx->idf("%s%d", spec.in, i))
+                            log_error("%s '%s' output %s%d drives '%s' port %s, but it can only drive %s%d of the next "
+                                      "%s in the chain.\n",
+                                      ci->type.c_str(ctx), ci->name.c_str(ctx), spec.out, i, usr.cell->name.c_str(ctx),
+                                      usr.port.c_str(ctx), spec.in, i, ci->type.c_str(ctx));
+                }
+                CellInfo *drv = nullptr;
+                for (int i = 0; i < spec.width; i++) {
+                    NetInfo *net = ci->getPort(ctx->idf("%s%d", spec.in, i));
+                    if (net == nullptr || net->driver.cell == nullptr || is_dsp_const(net))
+                        continue;
+                    if (net->driver.cell->type != ci->type || net->driver.port != ctx->idf("%s%d", spec.out, i) ||
+                        (drv != nullptr && net->driver.cell != drv) || net->driver.cell == ci)
+                        log_error("%s '%s' input %s%d must be driven by %s%d of the %s before it in the chain (one "
+                                  "%s for all of %s).\n",
+                                  ci->type.c_str(ctx), ci->name.c_str(ctx), spec.in, i, spec.out, i,
+                                  ci->type.c_str(ctx), ci->type.c_str(ctx), spec.in);
+                    drv = net->driver.cell;
+                }
+                if (drv == nullptr)
+                    continue;
+                auto key = std::make_pair(drv->name, int(spec.kind));
+                if (sinks.count(key))
+                    log_error("%s '%s' output %s feeds both '%s' and '%s', but it only reaches one neighbour.\n",
+                              drv->type.c_str(ctx), drv->name.c_str(ctx), spec.out, sinks.at(key)->name.c_str(ctx),
+                              ci->name.c_str(ctx));
+                sinks[key] = ci;
+                edges.push_back({drv, ci, spec.kind, 0, 0});
+                chained.at(index.at(ci->name)) = true;
+                chained.at(index.at(drv->name)) = true;
+            }
+        }
+        for (CellInfo *ci : dsps)
+            if (ci->cluster != ClusterId() && ci->cluster != ci->name)
+                edges.push_back(
+                        {ctx->cells.at(ci->cluster).get(), ci, Arch::DSP_LINK_OFFSET, ci->constr_x, ci->constr_z});
+
+        std::vector<int> parent(dsps.size());
+        for (size_t i = 0; i < dsps.size(); i++)
+            parent.at(i) = int(i);
+        std::function<int(int)> find = [&](int i) {
+            return parent.at(i) == i ? i : (parent.at(i) = find(parent.at(i)));
+        };
+        for (const Edge &e : edges)
+            parent.at(find(index.at(e.from->name))) = find(index.at(e.to->name));
+        std::map<int, std::vector<int>> groups;
+        for (size_t i = 0; i < dsps.size(); i++)
+            groups[find(int(i))].push_back(int(i));
+        std::map<int, std::vector<int>> group_edges;
+        for (size_t i = 0; i < edges.size(); i++)
+            group_edges[find(index.at(edges.at(i).from->name))].push_back(int(i));
+
+        ctx->init_dsp_block_cols();
+        for (auto &group : groups) {
+            bool any_chain = false;
+            int fixed = 0;
+            for (int i : group.second) {
+                any_chain |= chained.at(i);
+                fixed += dsps.at(i)->attrs.count(id_BEL) ? 1 : 0;
+            }
+            if (!any_chain)
+                continue;
+            if (fixed != 0 && fixed != int(group.second.size())) {
+                CellInfo *with = nullptr, *without = nullptr;
+                for (int i : group.second)
+                    (dsps.at(i)->attrs.count(id_BEL) ? with : without) = dsps.at(i);
+                log_error("%s '%s' has a fixed BEL but %s '%s', in the same DSP chain, doesn't: specify a fixed BEL "
+                          "for all the cells of a chain or none.\n",
+                          with->type.c_str(ctx), with->name.c_str(ctx), without->type.c_str(ctx),
+                          without->name.c_str(ctx));
+            }
+            if (fixed != 0) {
+                for (int ei : group_edges[group.first]) {
+                    const Edge &e = edges.at(ei);
+                    if (e.kind == Arch::DSP_LINK_OFFSET)
+                        continue;
+                    BelId from_bel = ctx->getBelByNameStr(e.from->attrs.at(id_BEL).as_string());
+                    BelId to_bel = ctx->getBelByNameStr(e.to->attrs.at(id_BEL).as_string());
+                    if (from_bel == BelId() || to_bel == BelId())
+                        continue;
+                    Loc from = ctx->getBelLocation(from_bel), to = ctx->getBelLocation(to_bel);
+                    Loc next;
+                    if (!ctx->dsp_link_loc(from, e.kind, false, 0, 0, next) || next != to)
+                        log_error("%s '%s' is placed at %s, which isn't the next site in the chain after %s '%s' at "
+                                  "%s.\n",
+                                  e.to->type.c_str(ctx), e.to->name.c_str(ctx), e.to->attrs.at(id_BEL).c_str(),
+                                  e.from->type.c_str(ctx), e.from->name.c_str(ctx), e.from->attrs.at(id_BEL).c_str());
+                }
+                continue;
+            }
+
+            CellInfo *root = nullptr;
+            for (int i : group.second) {
+                CellInfo *ci = dsps.at(i);
+                if (ci->cluster == ClusterId() || ci->cluster == ci->name) {
+                    root = ci;
+                    break;
+                }
+            }
+            NPNR_ASSERT(root != nullptr);
+            dict<IdString, std::vector<std::pair<int, bool>>> adj;
+            for (int ei : group_edges[group.first]) {
+                adj[edges.at(ei).from->name].emplace_back(ei, false);
+                adj[edges.at(ei).to->name].emplace_back(ei, true);
+            }
+            Arch::DspCluster dc;
+            std::vector<Arch::DspClusterEdge> checks;
+            dict<IdString, int> pos;
+            std::vector<bool> used(edges.size(), false);
+            pos[root->name] = 0;
+            dc.cells.push_back(root);
+            for (size_t q = 0; q < dc.cells.size(); q++) {
+                CellInfo *ci = dc.cells.at(q);
+                for (auto &link : adj[ci->name]) {
+                    if (used.at(link.first))
+                        continue;
+                    used.at(link.first) = true;
+                    const Edge &e = edges.at(link.first);
+                    CellInfo *other = link.second ? e.from : e.to;
+                    Arch::DspClusterEdge de{int(q), 0, e.kind, link.second, e.dx, e.dz};
+                    if (pos.count(other->name)) {
+                        de.to = pos.at(other->name);
+                        checks.push_back(de);
+                    } else {
+                        de.to = int(dc.cells.size());
+                        pos[other->name] = de.to;
+                        dc.cells.push_back(other);
+                        dc.edges.push_back(de);
+                    }
+                }
+            }
+            NPNR_ASSERT(dc.cells.size() == group.second.size());
+            dc.edges.insert(dc.edges.end(), checks.begin(), checks.end());
+            for (CellInfo *ci : dc.cells) {
+                ci->cluster = root->name;
+                ci->constr_children.clear();
+                ci->constr_x = ci->constr_y = ci->constr_z = 0;
+                ci->constr_abs_z = false;
+            }
+            for (size_t i = 1; i < dc.cells.size(); i++)
+                root->constr_children.push_back(dc.cells.at(i));
+            ctx->dsp_clusters[root->name] = dc;
+
+            std::vector<std::pair<CellInfo *, BelId>> placement;
+            bool fits = false;
+            for (BelId bel : ctx->getBels()) {
+                if (ctx->getBelType(bel) != root->type || !ctx->getClusterPlacement(root->name, bel, placement))
+                    continue;
+                Loc root_loc = ctx->getBelLocation(bel);
+                for (auto &p : placement) {
+                    Loc loc = ctx->getBelLocation(p.second);
+                    p.first->constr_x = loc.x - root_loc.x;
+                    p.first->constr_y = loc.y - root_loc.y;
+                    p.first->constr_z = loc.z - root_loc.z;
+                }
+                fits = true;
+                break;
+            }
+            if (!fits)
+                log_error("The DSP chain of %d cells containing %s '%s' doesn't fit anywhere on this device: it is "
+                          "longer than a DSP row, or its cascades and shift chains need different sites for a cell.\n",
+                          int(dc.cells.size()), root->type.c_str(ctx), root->name.c_str(ctx));
+            log_info("DSP: Constraining a chain of %d DSP cells to %s '%s'\n", int(dc.cells.size()),
+                     root->type.c_str(ctx), root->name.c_str(ctx));
         }
     }
 
@@ -1852,26 +2049,6 @@ class Ecp5Packer
             if (high.at(ci->name) != high.at(drv->name))
                 log_error("ALU24B '%s' cascades from ALU24B '%s', which is in the other kind of ALU24 site (low/high).\n",
                           ci->name.c_str(ctx), drv->name.c_str(ctx));
-            if (ci->attrs.count(id_BEL) != drv->attrs.count(id_BEL))
-                log_error("ALU24B '%s' cascades from ALU24B '%s': specify a fixed BEL for both or neither.\n",
-                          ci->name.c_str(ctx), drv->name.c_str(ctx));
-            if (ci->attrs.count(id_BEL))
-                continue;
-            if (drv->cluster != drv->name)
-                log_error("ALU24B '%s' cascades from '%s' into the next DSP block, which requires fixed BELs for all the "
-                          "ALU24Bs and MULT9X9Ds in the chain.\n",
-                          ci->name.c_str(ctx), drv->name.c_str(ctx));
-            std::vector<CellInfo *> moved = ci->constr_children;
-            moved.push_back(ci);
-            for (CellInfo *c : moved) {
-                c->cluster = drv->name;
-                c->constr_x += 4;
-                c->constr_z += 4;
-                drv->constr_children.push_back(c);
-            }
-            ci->constr_children.clear();
-            log_info("DSP: Constraining ALU24B '%s' to cascade from ALU24B '%s'\n", ci->name.c_str(ctx),
-                     drv->name.c_str(ctx));
         }
     }
 
