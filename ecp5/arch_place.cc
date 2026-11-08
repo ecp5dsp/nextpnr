@@ -404,8 +404,9 @@ bool Arch::is_dsp9_pair_valid(CellInfo *cell) const
                 reg_net(cell, "INPUTCFB", "RST", "RST0") == reg_net(other, "INPUTCFB", "RST", "RST0"));
     };
     if (cell->type == id_ALU24B)
-        return same_net(id_OPADDNSUB) && same_reg("OUTPUT") && same_reg("OPCODE_0") && same_reg("OPCODE_1") &&
-               same_cfb() && !(uses(cell, "CO") && uses(other, "R")) && !(uses(cell, "R") && uses(other, "CO"));
+        return same_net(id_OPADDNSUB) && same_param(id_OPCINSEL, "0") && same_reg("OUTPUT") && same_reg("OPCODE_0") &&
+               same_reg("OPCODE_1") && same_cfb() && !(uses(cell, "CO") && uses(other, "R")) &&
+               !(uses(cell, "R") && uses(other, "CO"));
     return same_net(id_SOURCEA) && same_net(id_OPPRE);
 }
 
