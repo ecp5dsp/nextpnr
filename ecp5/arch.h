@@ -1135,6 +1135,7 @@ struct Arch : BaseArch<ArchRanges>
         DSP_LINK_PRADD_A,
         DSP_LINK_PRADD_B,
         DSP_LINK_CIN,
+        DSP_LINK_CFB,
     };
     struct DspClusterEdge
     {
