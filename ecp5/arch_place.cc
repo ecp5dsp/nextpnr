@@ -194,12 +194,13 @@ bool Arch::isBelLocationValid(BelId bel, bool explain_invalid) const
             if (cell->type == id_PRADD18A && ((getBelLocation(bel).z & 3) == 0) !=
                                                      (str_or_default(cell->params, id_FB_MUX, "SHIFT") == "DISABLED"))
                 return false;
-            return is_dsp_half_mode_valid(cell) && is_dsp_location_valid(cell);
+            return is_dsp_half_mode_valid(cell) && is_dsp_location_valid(cell) && is_dsp_cib_valid(cell);
         } else if (cell->type.in(id_MULT9X9D, id_ALU24B, id_PRADD9A)) {
             if (cell->type == id_PRADD9A && ((getBelLocation(bel).z & 3) == 0) !=
                                                     (str_or_default(cell->params, id_FB_MUX, "SHIFT") == "DISABLED"))
                 return false;
-            return is_dsp_half_mode_valid(cell) && is_dsp9_pair_valid(cell) && is_dsp_location_valid(cell);
+            return is_dsp_half_mode_valid(cell) && is_dsp9_pair_valid(cell) && is_dsp_location_valid(cell) &&
+                   is_dsp_cib_valid(cell);
         } else {
             return true;
         }
@@ -327,6 +328,44 @@ Loc Arch::getClusterOffset(const CellInfo *cell) const
         }
     }
     return BaseArch::getClusterOffset(cell);
+}
+
+bool Arch::is_dsp_cib_valid(CellInfo *cell) const
+{
+    Loc loc = cell->getLocation();
+    int block_x = loc.x - (loc.z & 7);
+    dict<WireId, const NetInfo *> source;
+    for (Loc dsp_loc : dsp_block_bels(block_x, loc.y)) {
+        BelId bel = getBelByLocation(dsp_loc);
+        CellInfo *other = getBoundBelCell(bel);
+        if (other == nullptr)
+            continue;
+        for (auto &port : other->ports) {
+            if (port.second.type != PORT_IN || port.second.net == nullptr)
+                continue;
+            const std::string &name = port.first.str(this);
+            if (name.rfind("CLK", 0) == 0 || name.rfind("CE", 0) == 0 || name.rfind("RST", 0) == 0)
+                continue;
+            WireId wire = getBelPinWire(bel, port.first);
+            if (wire == WireId())
+                continue;
+            WireId src;
+            int n = 0;
+            for (PipId pip : getPipsUphill(wire)) {
+                src = getPipSrcWire(pip);
+                if (++n > 1)
+                    break;
+            }
+            if (n != 1)
+                continue;
+            auto found = source.find(src);
+            if (found == source.end())
+                source[src] = port.second.net;
+            else if (found->second != port.second.net)
+                return false;
+        }
+    }
+    return true;
 }
 
 bool Arch::is_dsp_half_mode_valid(CellInfo *cell) const

@@ -1121,6 +1121,7 @@ struct Arch : BaseArch<ArchRanges>
     bool is_dsp_location_valid(CellInfo *cell) const;
     std::vector<Loc> dsp_block_bels(int block_x, int block_y) const;
     bool is_dsp_half_mode_valid(CellInfo *cell) const;
+    bool is_dsp_cib_valid(CellInfo *cell) const;
     bool is_dsp9_pair_valid(CellInfo *cell) const;
     void remap_dsp_blocks();
     void remap_dsp_cell(CellInfo *ci, const std::array<IdString, 4> &ports, std::array<NetInfo *, 4> &assigned_nets);
