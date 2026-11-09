@@ -3252,6 +3252,7 @@ class Ecp5Packer
                         iol->params[id_GSR] = str_or_default(ci->params, id_GSR, "DISABLED");
                         ci->movePortTo(id_DI, iol, id_PADDI);
                         ci->movePortTo(id_Q, iol, id_INFF);
+                        ci->disconnectPort(id_M);
                         packed_cells.insert(cell.first);
                         continue;
                     }
@@ -3320,6 +3321,7 @@ class Ecp5Packer
                         // Data input
                         ci->movePortTo(id_DI, iol, tri ? id_TSDATA0 : id_TXDATA0);
                         iol->params[id_GSR] = str_or_default(ci->params, id_GSR, "DISABLED");
+                        ci->disconnectPort(id_M);
                         packed_cells.insert(cell.first);
                         continue;
                     }
