@@ -645,6 +645,7 @@ void configure_static(Arch *arch, PlacerStaticCfg &cfg)
 bool Arch::place()
 {
     std::string placer = str_or_default(settings, id_placer, defaultPlacer);
+    std::vector<CellInfo *> preplaced = preplace_dsps();
 
     if (placer == "heap") {
         PlacerHeapCfg cfg(getCtx());
@@ -686,6 +687,9 @@ bool Arch::place()
     if (bool_or_default(settings, id("arch.ooc")))
         for (auto &cell : cells)
             cell.second->belStrength = STRENGTH_LOCKED;
+
+    for (CellInfo *ci : preplaced)
+        ci->attrs.erase(id_BEL);
 
     // Once placement is complete, DSP slices sharing a block may need
     // CLK/CE/RST ports remapped to avoid conflicting assignments.

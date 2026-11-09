@@ -330,6 +330,118 @@ Loc Arch::getClusterOffset(const CellInfo *cell) const
     return BaseArch::getClusterOffset(cell);
 }
 
+bool Arch::preplace_dsp_units(const std::vector<CellInfo *> &units, size_t next, const std::vector<BelId> &bels,
+                              int &budget)
+{
+    if (next == units.size())
+        return true;
+    CellInfo *unit = units.at(next);
+    std::vector<std::pair<CellInfo *, BelId>> placement;
+    for (BelId bel : bels) {
+        if (getBelType(bel) != unit->type || !checkBelAvail(bel))
+            continue;
+        if (--budget < 0)
+            return false;
+        placement.clear();
+        if (unit->cluster != ClusterId()) {
+            if (!getClusterPlacement(unit->cluster, bel, placement))
+                continue;
+        } else {
+            placement.emplace_back(unit, bel);
+        }
+        bool free = true;
+        for (auto &p : placement)
+            free = free && checkBelAvail(p.second);
+        if (!free)
+            continue;
+        for (auto &p : placement)
+            bindBel(p.second, p.first, STRENGTH_WEAK);
+        bool valid = true;
+        pool<std::pair<int, int>> blocks;
+        for (auto &p : placement) {
+            Loc loc = getBelLocation(p.second);
+            blocks.insert(std::make_pair(loc.x - (loc.z & 7), loc.y));
+        }
+        for (auto &block : blocks)
+            for (Loc loc : dsp_block_bels(block.first, block.second)) {
+                BelId other = getBelByLocation(loc);
+                if (valid && other != BelId() && getBoundBelCell(other) != nullptr)
+                    valid = isBelLocationValid(other);
+            }
+        if (valid && preplace_dsp_units(units, next + 1, bels, budget))
+            return true;
+        for (auto &p : placement)
+            unbindBel(p.second);
+        if (budget < 0)
+            return false;
+    }
+    return false;
+}
+
+std::vector<CellInfo *> Arch::preplace_dsps()
+{
+    std::vector<CellInfo *> units, placed;
+    dict<IdString, int> count;
+    for (auto &cell : cells) {
+        CellInfo *ci = cell.second.get();
+        if (!ci->type.in(id_MULT18X18D, id_ALU54B, id_PRADD18A, id_MULT9X9D, id_ALU24B, id_PRADD9A))
+            continue;
+        if (ci->bel != BelId() || ci->attrs.count(id_BEL))
+            return placed;
+        count[ci->type]++;
+        if (ci->cluster == ClusterId() || getClusterRootCell(ci->cluster) == ci)
+            units.push_back(ci);
+    }
+    auto n = [&](IdString t) { return count.count(t) ? count.at(t) : 0; };
+    auto halves = [](int cells, int per_half) { return (cells + per_half - 1) / per_half; };
+    int need = std::max({halves(n(id_MULT18X18D), 2), n(id_ALU54B), halves(n(id_PRADD18A), 2)}) +
+               std::max({halves(n(id_MULT9X9D), 4), halves(n(id_ALU24B), 2), halves(n(id_PRADD9A), 4)});
+    std::vector<BelId> bels;
+    int have = 0;
+    for (BelId bel : getBels()) {
+        IdString type = getBelType(bel);
+        if (type == id_ALU54B)
+            have++;
+        if (type.in(id_MULT18X18D, id_ALU54B, id_PRADD18A, id_MULT9X9D, id_ALU24B, id_PRADD9A))
+            bels.push_back(bel);
+    }
+    if (units.empty() || need < have - 1)
+        return placed;
+    std::sort(bels.begin(), bels.end(), [&](BelId a, BelId b) {
+        Loc la = getBelLocation(a), lb = getBelLocation(b);
+        return std::make_tuple(la.y, la.x - (la.z & 7), la.z & 4, la.x, la.z) <
+               std::make_tuple(lb.y, lb.x - (lb.z & 7), lb.z & 4, lb.x, lb.z);
+    });
+    auto size = [&](CellInfo *ci) {
+        return ci->cluster == ClusterId() ? 1 : int(ci->constr_children.size()) + 1;
+    };
+    auto nine = [](CellInfo *ci) { return ci->type.in(id_MULT9X9D, id_ALU24B, id_PRADD9A); };
+    std::stable_sort(units.begin(), units.end(), [&](CellInfo *a, CellInfo *b) {
+        return std::make_tuple(nine(a), -size(a), a->type != id_ALU54B) <
+               std::make_tuple(nine(b), -size(b), b->type != id_ALU54B);
+    });
+    int budget = 200000;
+    if (!preplace_dsp_units(units, 0, bels, budget)) {
+        log_info("DSP: the design needs %d of the %d DSP halves; no placement of its DSPs found up front, leaving "
+                 "them to the placer\n",
+                 need, have);
+        return placed;
+    }
+    for (auto &cell : cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->bel == BelId() || !ci->type.in(id_MULT18X18D, id_ALU54B, id_PRADD18A, id_MULT9X9D, id_ALU24B, id_PRADD9A))
+            continue;
+        placed.push_back(ci);
+    }
+    for (CellInfo *ci : placed) {
+        ci->attrs[id_BEL] = std::string(nameOfBel(ci->bel));
+        unbindBel(ci->bel);
+    }
+    log_info("DSP: the design needs %d of the %d DSP halves; placed its %d DSP cells up front\n", need, have,
+             int(placed.size()));
+    return placed;
+}
+
 bool Arch::is_dsp_cib_valid(CellInfo *cell) const
 {
     Loc loc = cell->getLocation();
