@@ -1126,6 +1126,9 @@ struct Arch : BaseArch<ArchRanges>
     bool is_dsp_cib_valid(CellInfo *cell) const;
     bool is_dsp9_pair_valid(CellInfo *cell) const;
     void remap_dsp_blocks();
+    std::vector<CellInfo *> preplace_dsps();
+    bool preplace_dsp_units(const std::vector<CellInfo *> &units, size_t next, const std::vector<BelId> &bels,
+                            int &budget);
     void remap_dsp_cell(CellInfo *ci, const std::array<IdString, 4> &ports, std::array<NetInfo *, 4> &assigned_nets);
 
     enum DspLink : uint8_t
