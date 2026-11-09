@@ -53,6 +53,7 @@ struct ECP5Bitgen
     Context *ctx;
     ChipConfig cc;
     dict<std::pair<int, int>, dict<std::string, std::pair<std::string, IdString>>> dsp_selects;
+    dict<WireId, std::pair<bool, bool>> dsp_ties;
     std::string get_trellis_wirename(Location loc, WireId wire)
     {
         std::string basename = ctx->loc_info(wire)->wire_data[wire.index].name.get();
@@ -137,7 +138,12 @@ struct ECP5Bitgen
         for (const auto &tile : ctx->get_tiles_at_loc(cibsig.location.y, cibsig.location.x)) {
             if (tile.second.substr(0, 3) == "CIB" || tile.second.substr(0, 4) == "VCIB") {
 
-                cc.tiles[tile.first].add_enum("CIB." + basename + "MUX", out_value ? "1" : "0");
+                auto &enums = cc.tiles[tile.first].cenums;
+                std::string name = "CIB." + basename + "MUX";
+                enums.erase(std::remove_if(enums.begin(), enums.end(),
+                                           [&](const ConfigEnum &e) { return e.name == name; }),
+                            enums.end());
+                cc.tiles[tile.first].add_enum(name, out_value ? "1" : "0");
                 return;
             }
         }
@@ -533,8 +539,22 @@ struct ECP5Bitgen
                     port.first.str(ctx).substr(0, 6) == "SOURCE" || port.first.str(ctx).substr(0, 6) == "SIGNED" ||
                     port.first.str(ctx).substr(0, 2) == "OP")
                     continue;
-                bool value = bool_or_default(ci->params, ctx->id(port.first.str(ctx) + "MUX"), false);
-                tie_cib_signal(ctx->getBelPinWire(ci->bel, port.first), value);
+                IdString mux = ctx->id(port.first.str(ctx) + "MUX");
+                bool value = bool_or_default(ci->params, mux, false), given = ci->params.count(mux);
+                WireId wire = ctx->getBelPinWire(ci->bel, port.first);
+                std::string basename;
+                WireId cib = find_cib_signal(wire, basename);
+                auto tied = dsp_ties.find(cib);
+                if (tied != dsp_ties.end()) {
+                    if (tied->second.second && given && tied->second.first != value)
+                        log_error("DSP '%s' ties %s to %d, but another DSP of its block ties the same routing wire to "
+                                  "%d.\n",
+                                  ci->name.c_str(ctx), port.first.c_str(ctx), int(value), int(tied->second.first));
+                    if (tied->second.second && !given)
+                        continue;
+                }
+                dsp_ties[cib] = std::make_pair(value, given || (tied != dsp_ties.end() && tied->second.second));
+                tie_cib_signal(wire, value);
             }
         }
     }
